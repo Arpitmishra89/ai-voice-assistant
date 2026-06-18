@@ -24,8 +24,12 @@ app.get("/token", async (req, res) => {
   try {
     const identity = "user-" + Math.floor(Math.random() * 10000);
     const roomName = "room-" + identity; // ✅ unique room per user
+    const language = req.query.language || "en";
 
-    const at = new AccessToken(API_KEY, API_SECRET, { identity });
+    const at = new AccessToken(API_KEY, API_SECRET, {
+      identity,
+      metadata: JSON.stringify({ language }),
+    });
     at.addGrant({
       roomJoin: true,
       room: roomName,
@@ -34,7 +38,7 @@ app.get("/token", async (req, res) => {
     });
 
     const token = await at.toJwt();
-    console.log("✅ Generated token for:", identity, "room:", roomName);
+    console.log("✅ Generated token for:", identity, "room:", roomName, "lang:", language);
 
     res.json({ token, roomName }); // ✅ send roomName to frontend
   } catch (err) {
@@ -48,8 +52,13 @@ app.post("/token", async (req, res) => {
   try {
     const identity = "user-" + Math.floor(Math.random() * 10000);
     const roomName = "room-" + identity;
+    const { language } = req.body || {};
+    const userLang = language || "en";
 
-    const at = new AccessToken(API_KEY, API_SECRET, { identity });
+    const at = new AccessToken(API_KEY, API_SECRET, {
+      identity,
+      metadata: JSON.stringify({ language: userLang }),
+    });
     at.addGrant({
       roomJoin: true,
       room: roomName,
@@ -58,12 +67,17 @@ app.post("/token", async (req, res) => {
     });
 
     const token = await at.toJwt();
-    console.log("Generated token for:", identity, "room:", roomName);
+    console.log("Generated token for:", identity, "room:", roomName, "lang:", userLang);
 
     // Auto-dispatch agent to the same room
     try {
-      await agentDispatch.createDispatch(roomName, "voice-bot");
-      console.log("Agent dispatched to room:", roomName);
+      const dispatches = await agentDispatch.listDispatch(roomName);
+      if (dispatches && dispatches.length > 0) {
+        console.log("Agent already dispatched to room:", roomName);
+      } else {
+        await agentDispatch.createDispatch(roomName, "voice-bot");
+        console.log("Agent dispatched to room:", roomName);
+      }
     } catch (e) {
       console.warn("Agent dispatch failed (agent not running?):", e.message);
     }
@@ -81,9 +95,13 @@ app.post("/start-agent", async (req, res) => {
     const { roomName } = req.body; // ✅ use room from frontend
     console.log("📡 Dispatching agent to room:", roomName);
 
-    await agentDispatch.createDispatch(roomName, "voice-bot");
-
-    console.log("🚀 Agent dispatch sent");
+    const dispatches = await agentDispatch.listDispatch(roomName);
+    if (dispatches && dispatches.length > 0) {
+      console.log("Agent already dispatched to room:", roomName);
+    } else {
+      await agentDispatch.createDispatch(roomName, "voice-bot");
+      console.log("🚀 Agent dispatch sent");
+    }
     res.json({ success: true });
   } catch (err) {
     console.error("❌ Dispatch error:", err.message);
@@ -97,6 +115,7 @@ app.get("/", (req, res) => {
 });
 
 // ===== START SERVER =====
-app.listen(3001, () => {
-  console.log("🚀 Server running on http://localhost:3001");
+const PORT = process.env.PORT || 3001;
+app.listen(PORT, "0.0.0.0", () => {
+  console.log(`🚀 Server running on port ${PORT}`);
 });

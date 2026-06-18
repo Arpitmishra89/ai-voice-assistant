@@ -4,10 +4,9 @@ load_dotenv()
 import os
 import sys
 
-from livekit.plugins.deepgram import STT as DeepgramSTT, TTS as DeepgramTTS
 from livekit.plugins.groq import LLM as GroqLLM
 from livekit.plugins.silero import VAD as SileroVAD
-from livekit.plugins import sarvam
+from livekit.plugins import sarvam, deepgram
 
 
 _initialized = False
@@ -33,13 +32,20 @@ def _ensure_env():
     print("[ENV] All required keys present")
 
 
-def create_stt():
+def create_stt(language: str = "en"):
     _ensure_env()
-    return sarvam.STT(
-        language="hi-IN",
-        model="saarika:v2.5",
-        mode="transcribe",
-    )
+    if language == "hi":
+        return sarvam.STT(
+            language="hi-IN",
+            model="saarika:v2.5",
+            mode="transcribe",
+        )
+    else:
+        return sarvam.STT(
+            language="en-IN",
+            model="saarika:v2.5",
+            mode="transcribe",
+        )
 
 
 def create_llm():
@@ -50,25 +56,37 @@ def create_llm():
     )
 
 
-def create_tts():
+def create_tts(language: str = "en"):
     _ensure_env()
-    return sarvam.TTS(
-        target_language_code="hi-IN",
-        model="bulbul:v3",
-        speaker="shubh",
-        speech_sample_rate=22050,
-        min_buffer_size=50,
-        max_chunk_length=150,
-    )
+    if language == "hi":
+        return sarvam.TTS(
+            target_language_code="hi-IN",
+            model="bulbul:v3",
+            speaker="pooja",
+            speech_sample_rate=22050,
+            min_buffer_size=30,
+            max_chunk_length=120,
+            enable_preprocessing=False,
+        )
+    else:
+        return sarvam.TTS(
+            target_language_code="en-IN",
+            model="bulbul:v3",
+            speaker="shubh",
+            speech_sample_rate=22050,
+            min_buffer_size=30,
+            max_chunk_length=120,
+            enable_preprocessing=False,
+        )
 
 
 def create_vad():
     _ensure_env()
     vad = SileroVAD.load(
-        activation_threshold=0.3,
-        deactivation_threshold=0.4,
-        min_silence_duration=0.3,
-        prefix_padding_duration=0.3,
+        activation_threshold=0.35,
+        deactivation_threshold=0.45,
+        min_silence_duration=0.15,
+        prefix_padding_duration=0.2,
         sample_rate=16000,
     )
     return vad

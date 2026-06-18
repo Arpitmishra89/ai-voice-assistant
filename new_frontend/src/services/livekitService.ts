@@ -15,15 +15,15 @@ export interface DataChannelPayload {
   is_final?: boolean;
 }
 
-export async function fetchToken(): Promise<string> {
+export async function fetchToken(language: string = "en"): Promise<string> {
   if (!BACKEND_URL) {
     throw new Error("VITE_BACKEND_URL is not configured");
   }
 
-  const response = await fetch(`${BACKEND_URL}/token`, {
+  const response = await fetch(BACKEND_URL, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({}),
+    body: JSON.stringify({ language }),
   });
 
   if (!response.ok) {

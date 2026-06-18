@@ -111,6 +111,14 @@ export function useMicrophone(
   }, [stop]);
 
   useEffect(() => {
+    if (externalTrack) {
+      start().catch(console.error);
+    } else {
+      cleanup();
+    }
+  }, [externalTrack, start, cleanup]);
+
+  useEffect(() => {
     return () => { cleanup(); };
   }, [cleanup]);
 

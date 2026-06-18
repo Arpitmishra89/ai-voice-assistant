@@ -26,13 +26,40 @@ exports.handler = async (event) => {
   console.log("➡️ Normalized path:", path);
   console.log("➡️ Method:", method);
 
+  let body = {};
   try {
+    if (event.body) {
+      body = JSON.parse(event.body);
+    }
+  } catch (err) {
+    console.warn("⚠️ Failed to parse JSON body:", err.message);
+  }
+
+  const isTokenRoute = path === "/token" || path.endsWith("/token") || path.endsWith("/token_server");
+  const isStartAgentRoute = path === "/start-agent" || path.endsWith("/start-agent");
+
+  try {
+    // ===== OPTIONS (CORS preflight) =====
+    if (method === "OPTIONS") {
+      return {
+        statusCode: 200,
+        headers: corsHeaders(),
+        body: "",
+      };
+    }
+
     // ===== TOKEN ENDPOINT =====
-    if (path === "/token" && method === "GET") {
+    if (isTokenRoute && (method === "GET" || method === "POST")) {
       const identity = "user-" + Math.floor(Math.random() * 10000);
       const roomName = "room-" + identity;
 
-      const at = new AccessToken(API_KEY, API_SECRET, { identity });
+      // Extract language from body or query string
+      const language = body.language || event.queryStringParameters?.language || "en";
+
+      const at = new AccessToken(API_KEY, API_SECRET, {
+        identity,
+        metadata: JSON.stringify({ language }),
+      });
       at.addGrant({
         roomJoin: true,
         room: roomName,
@@ -41,24 +68,32 @@ exports.handler = async (event) => {
       });
 
       const token = await at.toJwt();
+      console.log("✅ Generated token for:", identity, "room:", roomName, "lang:", language);
 
-      console.log("✅ Generated token for:", identity, "room:", roomName);
+      // Auto-dispatch agent to the same room on POST token (matches token_server.js)
+      if (method === "POST") {
+        try {
+          const dispatches = await agentDispatch.listDispatch(roomName);
+          if (dispatches && dispatches.length > 0) {
+            console.log("Agent already dispatched to room:", roomName);
+          } else {
+            await agentDispatch.createDispatch(roomName, "voice-bot");
+            console.log("Agent dispatched to room:", roomName);
+          }
+        } catch (e) {
+          console.warn("Agent dispatch failed (agent not running?):", e.message);
+        }
+      }
 
       return {
         statusCode: 200,
-        headers: {
-          "Content-Type": "application/json",
-          "Access-Control-Allow-Origin": "*",
-          "Access-Control-Allow-Headers": "*",
-          "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
-        },
+        headers: corsHeaders(),
         body: JSON.stringify({ token, roomName }),
       };
     }
 
     // ===== START AGENT =====
-    if (path === "/start-agent" && method === "POST") {
-      const body = JSON.parse(event.body || "{}");
+    if (isStartAgentRoute && method === "POST") {
       const { roomName } = body;
 
       if (!roomName) {
@@ -70,10 +105,22 @@ exports.handler = async (event) => {
       }
 
       console.log("📡 Dispatching agent to room:", roomName);
-
-      await agentDispatch.createDispatch(roomName, "voice-bot");
-
-      console.log("🚀 Agent dispatch sent");
+      try {
+        const dispatches = await agentDispatch.listDispatch(roomName);
+        if (dispatches && dispatches.length > 0) {
+          console.log("Agent already dispatched to room:", roomName);
+        } else {
+          await agentDispatch.createDispatch(roomName, "voice-bot");
+          console.log("🚀 Agent dispatch sent successfully");
+        }
+      } catch (e) {
+        console.error("❌ Agent dispatch failed:", e.message);
+        return {
+          statusCode: 500,
+          headers: corsHeaders(),
+          body: JSON.stringify({ error: "Agent dispatch failed: " + e.message }),
+        };
+      }
 
       return {
         statusCode: 200,
@@ -88,15 +135,6 @@ exports.handler = async (event) => {
         statusCode: 200,
         headers: corsHeaders(),
         body: "Server is running",
-      };
-    }
-
-    // ===== OPTIONS (CORS preflight) =====
-    if (method === "OPTIONS") {
-      return {
-        statusCode: 200,
-        headers: corsHeaders(),
-        body: "",
       };
     }
 

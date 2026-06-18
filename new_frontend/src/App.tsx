@@ -9,11 +9,13 @@ import { useMicrophone } from "./hooks/useMicrophone";
 import { useLiveKit } from "./hooks/useLiveKit";
 import { useAgentState } from "./hooks/useAgentState";
 import { useConversation } from "./hooks/useConversation";
+import { useLanguage } from "./context/LanguageContext";
 import type { ListeningStatus } from "./types/voice";
 
 function App() {
   const conversation = useConversation();
   const agentStateHook = useAgentState();
+  const { language } = useLanguage();
 
   const [localError, setLocalError] = useState<string | null>(null);
 
@@ -26,6 +28,7 @@ function App() {
           }
           break;
         case "assistant_message":
+          //console.log("assistant_message received:", event.content);
           if (event.content) {
             conversation.addAssistantMessage(event.content);
           }
@@ -56,23 +59,20 @@ function App() {
   const startSession = useCallback(async () => {
     setLocalError(null);
     try {
-      await livekit.connect();
+      await livekit.connect(language);
       await livekit.setMicEnabled(true);
-      await audio.start();
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Failed to start session";
       setLocalError(msg);
-      audio.stop();
       return;
     }
-  }, [audio, livekit]);
+  }, [livekit, language]);
 
   const stopSession = useCallback(async () => {
-    audio.stop();
     await livekit.setMicEnabled(false);
     await livekit.disconnect();
     agentStateHook.reset();
-  }, [audio, livekit, agentStateHook]);
+  }, [livekit, agentStateHook]);
 
   const resetSession = useCallback(async () => {
     await stopSession();

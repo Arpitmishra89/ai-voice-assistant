@@ -105,7 +105,13 @@ const updateOrAddUserMessage = useCallback(
 );
 
   const addAssistantMessage = useCallback(
-    (content: string) => { addMessage("assistant", content); },
+    (content: string) => { 
+      const current = messagesRef.current;
+      const last = current[current.length - 1];
+      if(last && last.role === "assistant" && last.content.trim() === content.trim()){
+        return;
+      } 
+      addMessage("assistant", content);},
     [addMessage],
   );
 
