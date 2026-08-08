@@ -71,17 +71,22 @@ app.post("/token", async (req, res) => {
 
     // Auto-dispatch agent to the same room
     try {
-      const dispatches = await agentDispatch.listDispatch(roomName);
-      if (dispatches && dispatches.length > 0) {
-        console.log("Agent already dispatched to room:", roomName);
-      } else {
-        await agentDispatch.createDispatch(roomName, "voice-bot");
-        console.log("Agent dispatched to room:", roomName);
+      // 1. Explicitly create the room first so it exists for the dispatch client
+      try {
+        await roomService.createRoom({
+          name: roomName,
+          metadata: JSON.stringify({ language: userLang })
+        });
+        console.log("Created room:", roomName);
+      } catch (roomErr) {
+        console.warn("Room creation check completed:", roomErr.message);
       }
+      // 2. Now dispatch the agent
+      await agentDispatch.createDispatch(roomName, "voice-bot");
+      console.log("Agent dispatched to room:", roomName);
     } catch (e) {
       console.warn("Agent dispatch failed (agent not running?):", e.message);
     }
-
     res.json({ token, roomName });
   } catch (err) {
     console.error("Token error:", err);

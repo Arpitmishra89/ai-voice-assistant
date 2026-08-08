@@ -8,6 +8,16 @@ export interface AudioAnalyzer {
   cleanup: () => void;
 }
 
+// Global shared AudioContext to prevent exceeding browser limits
+let sharedAudioContext: AudioContext | null = null;
+
+function getSharedAudioContext() {
+  if (!sharedAudioContext || sharedAudioContext.state === "closed") {
+    sharedAudioContext = new window.AudioContext();
+  }
+  return sharedAudioContext;
+}
+
 export function useMicrophone(
   externalTrack?: MediaStreamTrack | null,
 ): AudioAnalyzer {
@@ -16,7 +26,6 @@ export function useMicrophone(
   const analyserRef = useRef<AnalyserNode | null>(null);
   const sourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
-  const contextRef = useRef<AudioContext | null>(null);
   const frameRef = useRef<number>(0);
   const runningRef = useRef(false);
   const smoothedRef = useRef(0);
@@ -59,8 +68,7 @@ export function useMicrophone(
     }
     streamRef.current = stream;
 
-    const ctx = new AudioContext();
-    contextRef.current = ctx;
+    const ctx = getSharedAudioContext();
     const source = ctx.createMediaStreamSource(stream);
     sourceRef.current = source;
 
@@ -96,19 +104,17 @@ export function useMicrophone(
     }
 
     if (streamRef.current) {
-      for (const track of streamRef.current.getTracks()) {
-        track.stop();
+      // CRITICAL FIX: Only stop tracks if we created them ourselves. Do not stop LiveKit's external track!
+      if (!externalTrack) {
+        for (const track of streamRef.current.getTracks()) {
+          track.stop();
+        }
       }
       streamRef.current = null;
     }
 
-    if (contextRef.current && contextRef.current.state !== "closed") {
-      contextRef.current.close().catch(() => {});
-      contextRef.current = null;
-    }
-
     analyserRef.current = null;
-  }, [stop]);
+  }, [stop, externalTrack]);
 
   useEffect(() => {
     if (externalTrack) {

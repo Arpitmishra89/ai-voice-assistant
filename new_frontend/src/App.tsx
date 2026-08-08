@@ -28,9 +28,8 @@ function App() {
           }
           break;
         case "assistant_message":
-          //console.log("assistant_message received:", event.content);
           if (event.content) {
-            conversation.addAssistantMessage(event.content);
+            conversation.updateOrAddAssistantMessage(event.content, event.is_final !== false);
           }
           break;
         case "agent_state":
