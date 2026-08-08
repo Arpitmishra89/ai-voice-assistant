@@ -1,4 +1,4 @@
-# AlgoFlow AI Voice Assistant (Healthcare)
+# AI Voice Assistant (Healthcare)
 
 An intelligent, real-time bilingual voice assistant designed to automate hospital receptionist workflows. "Priya", our AI agent, seamlessly converses with patients in English and Hindi, understands their symptoms, automatically maps them to the correct medical specialization, and handles end-to-end appointment bookings. 
 
@@ -72,5 +72,4 @@ npm run dev
 6.  **Patient Verification (Tool Call):** Looks up patient history via phone number.
 7.  **Finalization & Hand-off:** Saves the appointment into DynamoDB, finalizes the session, and triggers a graceful shutdown of the conversational loop.
 
----
-*Developed by the AlgoFlow Team.*
+
