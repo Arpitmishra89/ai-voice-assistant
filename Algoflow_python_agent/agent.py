@@ -75,19 +75,20 @@ class TurnLogger:
 RESULT_SEPARATOR = "<<RESULT>>"
 
 
-def clean_llm_speech(text: str) -> str:
+def clean_llm_speech(text: str, strip_edges: bool = True) -> str:
     if not text:
         return ""
     # 1. Remove parenthetical stage directions like (Waiting for user response), (pauses), etc.
     text = re.sub(r'\s*\([^)]*(?:waiting|response|pause|reply|user|patient|listen|silent)[^)]*\)', '', text, flags=re.IGNORECASE)
-    # 2. Remove leaked chain-of-thought and internal monologue (e.g. "We need to continue after they give age.")
-    text = re.sub(r'\s*(?:(?:we|i)\s+(?:need\s+to|have\s+to|must|should|will\s+now)\s+[^.?!]+[.?!]?|next\s+step\s+is\s+[^.?!]+[.?!]?|note:\s*[^.?!]+[.?!]?)', '', text, flags=re.IGNORECASE)
+    # 2. Remove leaked explicit meta-markers (e.g. "Next step is ...", "Note: ...")
+    text = re.sub(r'\s*(?:next\s+step\s+is\s+[^.?!]+[.?!]?|note:\s*[^.?!]+[.?!]?)', '', text, flags=re.IGNORECASE)
     # 3. Fix missing spaces between sentences (e.g. "?What" -> "? What", ".Could" -> ". Could")
     text = re.sub(r'([.?!])([A-Za-z])', r'\1 \2', text)
-    # 4. Deduplicate consecutive duplicate questions or sentences (e.g. "Which slot do you prefer? Which slot do you prefer?")
+    # 4. Deduplicate consecutive duplicate questions or sentences
     text = re.sub(r'([^.?!]+[.?!])(?:\s+\1)+', r'\1', text, flags=re.IGNORECASE)
-    # 5. Clean up extra whitespace
-    return re.sub(r'\s+', ' ', text).strip()
+    # 5. Collapse excess spaces while preserving boundary spacing during streaming if requested
+    text = re.sub(r'[ \t]+', ' ', text)
+    return text.strip() if strip_edges else text
 
 
 def split_response(text: str) -> tuple[str, dict | None]:
@@ -105,12 +106,52 @@ def split_response(text: str) -> tuple[str, dict | None]:
 
 
 
-PATIENT_APPOINTMENT_DB = []
+_ONES_WORDS = {
+    "zero": 0, "oh": 0, "one": 1, "two": 2, "three": 3, "four": 4,
+    "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9,
+    "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14,
+    "fifteen": 15, "sixteen": 16, "seventeen": 17, "eighteen": 18, "nineteen": 19,
+}
+_TENS_WORDS = {
+    "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50,
+    "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90,
+}
+
+
+def normalize_spoken_numbers(text: str) -> str:
+    if not text:
+        return text
+    # Fix Deepgram smart_format phone colons (e.g. 87650:404094 -> 87650404094)
+    text = re.sub(r'(\d+):(\d+)', r'\1\2', text)
+    # Compound numbers like "Twenty two" / "twenty-two" -> "22"
+    text = re.sub(
+        r'\b(twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)[\s-]+(one|two|three|four|five|six|seven|eight|nine)\b',
+        lambda m: str(_TENS_WORDS[m.group(1).lower()] + _ONES_WORDS[m.group(2).lower()]),
+        text,
+        flags=re.IGNORECASE,
+    )
+    # Standalone single-word numbers (e.g. "Eighteen.", "Thirty.")
+    standalone = re.match(r'^\s*([a-z]+)([.?!]*)\s*$', text, flags=re.IGNORECASE)
+    if standalone:
+        word = standalone.group(1).lower()
+        val = _ONES_WORDS.get(word, _TENS_WORDS.get(word))
+        if val is not None:
+            return f"{val}{standalone.group(2)}"
+    # Age phrases like "I am eighteen" / "age is twenty"
+    text = re.sub(
+        r'\b(age\s+(?:is\s+)?|i\s+am\s+|i\'m\s+)(zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)\b',
+        lambda m: f"{m.group(1)}{_ONES_WORDS.get(m.group(2).lower(), _TENS_WORDS.get(m.group(2).lower()))}",
+        text,
+        flags=re.IGNORECASE,
+    )
+    return text
 
 
 class FlowStep(Enum):
     GATHER_INFO = 1
-    COMPLETED = 2
+    AWAIT_CONFIRMATION = 2
+    READY_TO_BOOK = 3
+    COMPLETED = 4
 
 class BookingState:
     def __init__(self):
@@ -126,6 +167,9 @@ class BookingState:
         self.agent = None
         self.potential_match = None
         self.flow_step = FlowStep.GATHER_INFO
+        self.user_turn_seq = 0
+        self.confirmation_requested_at_turn: int | None = None
+        self.last_user_text: str = ""
 
 
 def get_dynamic_state_string(state: BookingState) -> str:
@@ -169,20 +213,31 @@ MANDATORY CONVERSATION GUARDRAILS (ALL STEPS):
             "चरण 2 - डॉक्टर और स्लॉट बताना:\n"
             "- लक्षण मिलने पर 'check_doctor' कॉल करें।\n"
             "- डॉक्टर का नाम, फीस और सभी उपलब्ध स्लॉट्स बोलकर बताएं।\n"
-            "- केवल पूछें: 'आप कौन सा समय पसंद करेंगे?' और तुरंत रुक जाएं।\n"
-            "- गार्डरेल: इस टर्न में फोन नंबर, उम्र या नाम बिल्कुल न पूछें। यूजर के स्लॉट चुनने की प्रतीक्षा करें।\n\n"
+            "- यदि एक से अधिक स्लॉट हैं, तो केवल पूछें: 'आप कौन सा समय पसंद करेंगे?' और तुरंत रुक जाएं।\n"
+            "- यदि केवल 1 स्लॉट उपलब्ध है, तो केवल पूछें: 'क्या आप यह स्लॉट बुक करना चाहेंगे?' और तुरंत रुक जाएं।\n"
+            "- गार्डरेल: इस टर्न में फोन नंबर, उम्र या नाम बिल्कुल न पूछें। यूजर के स्लॉट चुनने/पुष्टि करने की प्रतीक्षा करें।\n\n"
             "चरण 3 - संपर्क विवरण मांगना:\n"
             "- जब यूजर स्लॉट बता दे, तो कहें: 'कृपया अपना 10 अंकों का मोबाइल नंबर और अपनी उम्र बताएं?' और रुक जाएं।\n"
             "- गार्डरेल: अभी नाम न पूछें। फोन नंबर और उम्र की प्रतीक्षा करें।\n\n"
             "चरण 4 - मरीज की पहचान:\n"
             "- 10 अंकों का नंबर और उम्र मिलने पर 'check_patient_by_phone' कॉल करें।\n"
-            "- यदि मौजूदा मरीज हैं: नाम से स्वागत करें ('नमस्ते [नाम] जी!'), विवरण दोहराएं, और केवल पूछें: 'क्या मैं इस अपॉइंटमेंट की पुष्टि कर दूँ?' और रुक जाएं।\n"
+            "- यदि मौजूदा मरीज हैं: नाम से स्वागत करें ('नमस्ते [नाम] जी!'), विवरण दोहराएं, और केवल पूछें: 'क्या मैं इस अपॉइंटमेंट की पुष्टि कर दूँ?' और तुरंत रुक जाएं।\n"
             "- यदि नए मरीज हैं: केवल पूछें: 'चूंकि यह आपकी पहली मुलाकात है, क्या मैं आपका पूरा नाम जान सकती हूँ?' और रुक जाएं।\n\n"
             "चरण 5 - नए मरीज का नाम सहेजना:\n"
-            "- जब नया मरीज नाम बताए, तो 'save_patient_name' कॉल करें। विवरण दोहराएं और पूछें: 'क्या मैं इस अपॉइंटमेंट की पुष्टि कर दूँ?' और रुक जाएं।\n\n"
+            "- जब नया मरीज नाम बताए, तो 'save_patient_name' कॉल करें। विवरण दोहराएं और केवल पूछें: 'क्या मैं इस अपॉइंटमेंट की पुष्टि कर दूँ?' और तुरंत रुक जाएं।\n"
+            "- निषिद्ध: यूजर के उत्तर के बिना कभी भी अपनी ओर से 'हाँ' न बोलें।"
+        )
+        await_confirm = (
+            "आपने अभी अपॉइंटमेंट का विवरण बताया है और पूछा है: 'क्या मैं इस अपॉइंटमेंट की पुष्टि कर दूँ?'\n"
+            "- अब तुरंत रुक जाएं और यूजर के जवाब की प्रतीक्षा करें।\n"
+            "- कभी भी खुद से 'हाँ' या पुष्टि का उत्तर न लिखें।"
+        )
+        ready_to_book = (
             "चरण 6 - अंतिम पुष्टि और बैकएंड हैंडऑफ:\n"
-            "- जब यूजर पुष्टि करे ('हाँ', 'कर दो'), तब 'hand_off_to_backend' कॉल करें।\n"
-            "- कहें: 'आपका अपॉइंटमेंट बुक हो गया है और डिटेल्स एसएमएस द्वारा भेज दी गई हैं। धन्यवाद!' और रुक जाएं।"
+            "- अब यूजर ने आपकी पुष्टि प्रश्न का उत्तर दिया है।\n"
+            "- यदि यूजर ने पुष्टि की है ('हाँ', 'जी', 'कर दो', 'ठीक है', 'बुक कर दो', 'yes', 'confirm'), तो 'hand_off_to_backend' कॉल करें।\n"
+            "- कॉल करने के बाद कहें: 'आपका अपॉइंटमेंट बुक हो गया है और डिटेल्स एसएमएस द्वारा भेज दी गई हैं। धन्यवाद!' और रुक जाएं।\n"
+            "- यदि यूजर मना करे या समय/डॉक्टर बदलना चाहे, तो 'hand_off_to_backend' कॉल न करें; पूछें कि वे क्या बदलना चाहते हैं।"
         )
         completed_step = "The booking is complete. Say goodbye politely in Hindi."
     else:
@@ -193,26 +248,38 @@ MANDATORY CONVERSATION GUARDRAILS (ALL STEPS):
             "STEP 2 - DOCTOR & SLOTS PRESENTATION:\n"
             "- When user provides a symptom, call 'check_doctor'.\n"
             "- When 'check_doctor' returns: Speak the doctor's name, consultation fee, and list EVERY available slot in full using spoken text.\n"
-            "- End your response with ONLY: 'Which slot do you prefer?' and STOP SPEAKING IMMEDIATELY.\n"
-            "- GUARDRAIL: Do NOT ask for phone number, age, or name in this turn. Wait for the user to choose their slot.\n\n"
+            "- If multiple slots exist, end with ONLY: 'Which slot do you prefer?' and STOP SPEAKING IMMEDIATELY.\n"
+            "- If only 1 slot exists, end with ONLY: 'Would you like to book this slot?' and STOP SPEAKING IMMEDIATELY.\n"
+            "- GUARDRAIL: Do NOT ask for phone number, age, or name in this turn. Wait for the user to choose or confirm the slot.\n\n"
             "STEP 3 - CONTACT DETAILS INTAKE:\n"
             "- When user specifies their chosen slot (e.g. '10 to 11 am'), acknowledge it and ask ONLY: 'May I have your 10-digit phone number and your age, please?' and STOP SPEAKING.\n"
             "- GUARDRAIL: Do NOT ask for patient name yet (existing members are identified by phone number). Wait for phone and age.\n\n"
             "STEP 4 - PATIENT LOOKUP & ROUTING:\n"
             "- When user gives their 10-digit phone number and age, call 'check_patient_by_phone'.\n"
-            "- If EXISTING patient: Welcome them back by name (e.g. 'Welcome back Tushar!'). Summarize their appointment (Doctor, Date, Slot, Fee). Ask ONLY: 'Would you like me to confirm this booking?' and STOP SPEAKING.\n"
+            "- If EXISTING patient: Welcome them back by name (e.g. 'Welcome back Tushar!'). Summarize their appointment (Doctor, Date, Slot, Fee). Ask ONLY: 'Would you like me to confirm this booking?' and STOP SPEAKING IMMEDIATELY.\n"
             "- If NEW patient: Say: 'Since this is your first visit, may I have your full name, please?' and STOP SPEAKING. Wait for their name.\n\n"
             "STEP 5 - NEW PATIENT REGISTRATION:\n"
             "- When new patient provides their name, call 'save_patient_name'.\n"
-            "- Summarize the appointment for them and ask ONLY: 'Would you like me to confirm this booking?' and STOP SPEAKING.\n\n"
+            "- Summarize the appointment for them and ask ONLY: 'Would you like me to confirm this booking?' and STOP SPEAKING IMMEDIATELY.\n"
+            "- PROHIBITED: NEVER answer your own question or confirm on the caller's behalf."
+        )
+        await_confirm = (
+            "You just asked: 'Would you like me to confirm this booking?'\n"
+            "- STOP SPEAKING IMMEDIATELY and wait for the caller's actual reply.\n"
+            "- NEVER answer your own question or confirm on the caller's behalf."
+        )
+        ready_to_book = (
             "STEP 6 - BOOKING CONFIRMATION & HANDOFF:\n"
-            "- When user confirms with 'yes', 'confirm', or 'book it', call 'hand_off_to_backend'.\n"
-            "- Say: 'Your appointment is confirmed and details will be sent via SMS. Have a great day!' and STOP SPEAKING. Do NOT ask any more questions."
+            "- The caller has now replied to your confirmation question.\n"
+            "- ONLY if the caller explicitly confirmed (e.g. 'yes', 'confirm', 'book it', 'sure', 'okay'), call 'hand_off_to_backend' and then say: 'Your appointment is confirmed and details will be sent via SMS. Have a great day!'\n"
+            "- If the caller declined or asked to change anything, do NOT call 'hand_off_to_backend'; ask what they would like to change."
         )
         completed_step = "The booking is complete. Say goodbye politely in English."
 
     step_prompts = {
         FlowStep.GATHER_INFO: gather_info,
+        FlowStep.AWAIT_CONFIRMATION: await_confirm,
+        FlowStep.READY_TO_BOOK: ready_to_book,
         FlowStep.COMPLETED: completed_step,
     }
 
@@ -270,50 +337,87 @@ class VoiceAgentTools:
         self.state = state
         self.language = state.language
 
+    def _format_hour_range(self, dt: datetime, include_on_prefix: bool = False) -> str:
+        date_str = f"{dt.day} {dt.strftime('%B')}"
+        end_dt = dt + timedelta(hours=1)
+
+        def _fmt_12h(t: datetime) -> tuple[str, str]:
+            hour12 = t.hour % 12 or 12
+            time_txt = f"{hour12}:{t.minute:02d}" if t.minute else str(hour12)
+            period = "am" if t.hour < 12 else "pm"
+            return time_txt, period
+
+        start_txt, start_period = _fmt_12h(dt)
+        end_txt, end_period = _fmt_12h(end_dt)
+
+        if self.language == "hi":
+            return f"{date_str} को {start_txt} से {end_txt} बजे"
+
+        range_txt = (
+            f"{start_txt}-{end_txt}{end_period}"
+            if start_period == end_period
+            else f"{start_txt}{start_period}-{end_txt}{end_period}"
+        )
+        prefix = "on " if include_on_prefix else ""
+        suffix = "between " if include_on_prefix else ""
+        return f"{prefix}{date_str} {suffix}{range_txt}"
+
     def _format_slots_grouped(self, slots: list[str]) -> str:
         parts = []
         for s in slots:
             try:
                 dt = datetime.strptime(s, "%Y-%m-%dT%H:%M")
-                date_str = f"{dt.day} {dt.strftime('%B')}"
-                
-                h1 = dt.hour if dt.hour <= 12 else dt.hour - 12
-                if h1 == 0: h1 = 12
-                h2 = dt.hour + 1
-                h2_disp = h2 if h2 <= 12 else h2 - 12
-                if h2_disp == 0: h2_disp = 12
-                
-                if self.language == "hi":
-                    spoken = f"{date_str} को {h1} से {h2_disp} बजे"
-                else:
-                    period = "am" if dt.hour < 12 else "pm"
-                    spoken = f"{date_str} {h1}-{h2_disp}{period}"
-                
+                spoken = self._format_hour_range(dt, include_on_prefix=False)
                 parts.append(f"(ID: '{s}' | Spoken: '{spoken}')")
             except Exception:
                 pass
-                
         return ", ".join(parts)
 
     def _format_slot(self, slot_str: str) -> str:
         try:
             dt = datetime.strptime(slot_str, "%Y-%m-%dT%H:%M")
-            date_str = f"{dt.day} {dt.strftime('%B')}"
-            
-            h1 = dt.hour if dt.hour <= 12 else dt.hour - 12
-            if h1 == 0: h1 = 12
-            
-            h2 = dt.hour + 1
-            h2_disp = h2 if h2 <= 12 else h2 - 12
-            if h2_disp == 0: h2_disp = 12
-            
-            if self.language == "hi":
-                return f"{date_str} को {h1} से {h2_disp} बजे"
-            else:
-                period = "am" if dt.hour < 12 else "pm"
-                return f"on {date_str} between {h1}-{h2_disp}{period}"
+            return self._format_hour_range(dt, include_on_prefix=True)
         except Exception:
             return slot_str
+
+    async def _build_doctor_found_response(self, doctor: dict, header: str) -> str:
+        slots = doctor['available_slots']
+        slots_str = self._format_slots_grouped(slots)
+        self.state.doctor_name = doctor['doctor_name']
+        if len(slots) == 1:
+            self.state.appointment_time = slots[0]
+        if self.state.agent:
+            await update_state_in_context(self.state)
+
+        if len(slots) == 1:
+            closing_q = (
+                "क्या आप यह स्लॉट बुक करना चाहेंगे?"
+                if self.language == "hi"
+                else "Would you like to book this slot?"
+            )
+            speaking_instruction = (
+                f"SPEAKING INSTRUCTION: Only one slot is available. Speak the doctor's name, fee, and that single available slot using the 'Spoken' text. "
+                f"Conclude by asking ONLY: '{closing_q}' and STOP SPEAKING. Do NOT ask 'Which slot do you prefer?' since only one slot exists. "
+                f"Do NOT ask for phone number, age, or patient name yet! Wait for the patient's reply."
+            )
+        else:
+            closing_q = (
+                "आप कौन सा समय पसंद करेंगे?"
+                if self.language == "hi"
+                else "Which slot do you prefer?"
+            )
+            speaking_instruction = (
+                f"SPEAKING INSTRUCTION: In your reply, speak the doctor's name, fee, and list EVERY single available slot using the 'Spoken' text. "
+                f"Conclude by asking ONLY: '{closing_q}' and STOP SPEAKING. Do NOT ask for phone number, age, or patient name yet! Do NOT combine steps. Wait for the patient's reply."
+            )
+
+        return (
+            f"{header}\n"
+            f"Consultation Fee: {doctor['fee']} INR\n"
+            f"Available Slots: {slots_str}\n"
+            f"{speaking_instruction}\n"
+            f"BACKEND INSTRUCTION: When you call `hand_off_to_backend` later, you MUST pass the raw ID (e.g. '2026-07-02T10:00') as the appointment_time argument, NEVER the spoken text."
+        )
 
     @llm.function_tool(
         description="Find an available doctor and get their list of available slots based on the patient's concern. The concern MUST be translated to English before calling this tool (e.g. 'headache' instead of 'सिर दर्द')."
@@ -335,35 +439,18 @@ class VoiceAgentTools:
 
         specialization = map_symptoms_to_specialization(concern)
         doctor = await find_available_doctor(specialization)
-        
         if doctor and doctor.get('available_slots'):
-            slots_str = self._format_slots_grouped(doctor['available_slots'])
-            self.state.doctor_name = doctor['doctor_name']
-            if self.state.agent:
-                await update_state_in_context(self.state)
-            
-            return (
-                f"Doctor Found: {doctor['doctor_name']} (Specialization: {doctor['specialization']})\n"
-                f"Consultation Fee: {doctor['fee']} INR\n"
-                f"Available Slots: {slots_str}\n"
-                f"SPEAKING INSTRUCTION: In your reply, speak the doctor's name, fee, and list EVERY single available slot using the 'Spoken' text. Conclude by asking ONLY: 'Which slot do you prefer?' and STOP SPEAKING. Do NOT ask for phone number, age, or patient name yet! Do NOT combine steps. Wait for the patient's reply.\n"
-                f"BACKEND INSTRUCTION: When you call `hand_off_to_backend` later, you MUST pass the raw ID (e.g. '2026-07-02T10:00') as the appointment_time argument, NEVER the spoken text."
+            return await self._build_doctor_found_response(
+                doctor,
+                f"Doctor Found: {doctor['doctor_name']} (Specialization: {doctor['specialization']})",
             )
-        
+
         # Fallback to general physician if specialist is missing or fully booked
         fallback_doc = await find_available_doctor("General Medicine")
         if fallback_doc and fallback_doc.get('available_slots'):
-            slots_str = self._format_slots_grouped(fallback_doc['available_slots'])
-            self.state.doctor_name = fallback_doc['doctor_name']
-            if self.state.agent:
-                await update_state_in_context(self.state)
-            
-            return (
-                f"No specific specialist found or they were fully booked. General Physician Found: {fallback_doc['doctor_name']}\n"
-                f"Consultation Fee: {fallback_doc['fee']} INR\n"
-                f"Available Slots: {slots_str}\n"
-                f"SPEAKING INSTRUCTION: In your reply, speak the general physician's name, fee, and list EVERY single available slot using the 'Spoken' text. Conclude by asking ONLY: 'Which slot do you prefer?' and STOP SPEAKING. Do NOT ask for phone number, age, or patient name yet! Do NOT combine steps. Wait for the patient's reply.\n"
-                f"BACKEND INSTRUCTION: When you call `hand_off_to_backend` later, you MUST pass the raw ID (e.g. '2026-07-02T10:00') as the appointment_time argument, NEVER the spoken text."
+            return await self._build_doctor_found_response(
+                fallback_doc,
+                f"No specific specialist found or they were fully booked. General Physician Found: {fallback_doc['doctor_name']}",
             )
             
         return "Tell the patient no doctor is available for their concern at this moment, as all slots are fully booked."
@@ -382,7 +469,7 @@ class VoiceAgentTools:
         digits = "".join(c for c in contact_number if c.isdigit())
         if len(digits) == 11 and digits.startswith('0'):
             digits = digits[1:]
-        elif len(digits) == 12 and (digits.startswith('91') or digits.startswith('+91')):
+        elif len(digits) == 12 and digits.startswith('91'):
             digits = digits[-10:]
                 
         if len(digits) != 10:
@@ -436,6 +523,8 @@ class VoiceAgentTools:
                 self.state.patient_id = patient_id
                 if db_age is not None:
                     self.state.age = int(db_age)
+                self.state.flow_step = FlowStep.AWAIT_CONFIRMATION
+                self.state.confirmation_requested_at_turn = self.state.user_turn_seq
                 
                 print(f"[SYSTEM TOOL] Found existing patient. (ID: {patient_id})")
                 if self.state.agent:
@@ -449,8 +538,8 @@ class VoiceAgentTools:
                         f"STEP GUARDRAILS:\n"
                         f"1. Greet: 'नमस्ते {patient_name} जी, स्वागत है!'.\n"
                         f"2. Summarize: {doc_name} के साथ {slot_disp} पर अपॉइंटमेंट।\n"
-                        f"3. Ask ONLY: 'क्या मैं इस अपॉइंटमेंट की पुष्टि कर दूँ?' and STOP SPEAKING.\n"
-                        f"4. PROHIBITED: Do NOT call 'hand_off_to_backend' yet. You MUST wait for the user to explicitly say yes/confirm."
+                        f"3. Ask ONLY: 'क्या मैं इस अपॉइंटमेंट की पुष्टि कर दूँ?' and STOP SPEAKING IMMEDIATELY.\n"
+                        f"4. PROHIBITED: Do NOT say 'हाँ' or answer your own question. Wait for the patient's reply."
                     )
                 else:
                     return (
@@ -458,16 +547,17 @@ class VoiceAgentTools:
                         f"STEP GUARDRAILS:\n"
                         f"1. Greet: 'Welcome back {patient_name}!'.\n"
                         f"2. Summarize: Appointment with {doc_name} on {slot_disp}.\n"
-                        f"3. Ask ONLY: 'Would you like me to confirm this booking?' and STOP SPEAKING.\n"
-                        f"4. PROHIBITED: Do NOT call 'hand_off_to_backend' yet. You MUST wait for the user to explicitly confirm ('yes', 'confirm', 'book it')."
+                        f"3. Ask ONLY: 'Would you like me to confirm this booking?' and STOP SPEAKING IMMEDIATELY.\n"
+                        f"4. PROHIBITED: Do NOT answer your own question or confirm on the patient's behalf. Wait for their spoken reply."
                     )
             else:
                 self.state.is_existing = False
                 self.state.patient_name = None
                 self.state.patient_id = None
-                self.state.age = None
+                self.state.flow_step = FlowStep.GATHER_INFO
+                self.state.confirmation_requested_at_turn = None
                 
-                print(f"[SYSTEM TOOL] Patient with phone {digits} does not exist.")
+                print(f"[SYSTEM TOOL] Patient with phone {masked_phone} does not exist.")
                 if self.state.agent:
                     await update_state_in_context(self.state)
                     
@@ -495,6 +585,8 @@ class VoiceAgentTools:
     async def save_patient_name(self, patient_name: str) -> str:
         """Save the patient's name to the system."""
         self.state.patient_name = patient_name
+        self.state.flow_step = FlowStep.AWAIT_CONFIRMATION
+        self.state.confirmation_requested_at_turn = self.state.user_turn_seq
         if self.state.agent:
             await update_state_in_context(self.state)
             
@@ -505,16 +597,16 @@ class VoiceAgentTools:
                 f"Patient name '{patient_name}' saved successfully.\n"
                 f"STEP GUARDRAILS:\n"
                 f"1. Summarize: {patient_name} जी के लिए {doc_name} के साथ {slot_disp} पर अपॉइंटमेंट।\n"
-                f"2. Ask ONLY: 'क्या मैं इस अपॉइंटमेंट की पुष्टि कर दूँ?' and STOP SPEAKING.\n"
-                f"3. PROHIBITED: Do NOT call 'hand_off_to_backend' yet. You MUST wait for the user to confirm ('हाँ', 'कर दो')."
+                f"2. Ask ONLY: 'क्या मैं इस अपॉइंटमेंट की पुष्टि कर दूँ?' and STOP SPEAKING IMMEDIATELY.\n"
+                f"3. PROHIBITED: Do NOT answer your own question or say 'हाँ'. Wait for the patient's reply."
             )
         else:
             return (
                 f"Patient name '{patient_name}' saved successfully.\n"
                 f"STEP GUARDRAILS:\n"
                 f"1. Summarize: Appointment for {patient_name} with {doc_name} on {slot_disp}.\n"
-                f"2. Ask ONLY: 'Would you like me to confirm this booking?' and STOP SPEAKING.\n"
-                f"3. PROHIBITED: Do NOT call 'hand_off_to_backend' yet. You MUST wait for the user to confirm ('yes', 'confirm', 'book it')."
+                f"2. Ask ONLY: 'Would you like me to confirm this booking?' and STOP SPEAKING IMMEDIATELY.\n"
+                f"3. PROHIBITED: Do NOT answer your own question or confirm on the patient's behalf. Wait for their spoken reply."
             )
 
     @llm.function_tool(
@@ -531,9 +623,18 @@ class VoiceAgentTools:
     ) -> str:
         """Hand off data to Agent B and disconnect."""
         
-        # 0. Idempotency Lock
+        # 0. Idempotency & Confirmation Turn Gate
         if self.state.flow_step == FlowStep.COMPLETED:
             return "Error: Booking already handed off. Do not call this function again."
+        if (
+            self.state.flow_step != FlowStep.READY_TO_BOOK
+            or self.state.confirmation_requested_at_turn is None
+            or self.state.user_turn_seq <= self.state.confirmation_requested_at_turn
+        ):
+            return (
+                "Error: Patient has NOT replied to the confirmation question yet. "
+                "STOP and ask 'Would you like me to confirm this booking?' and wait for their spoken reply."
+            )
         
         
         # 1. Validate Patient Name (no dummy names)
@@ -578,18 +679,24 @@ class VoiceAgentTools:
                     transcript_lines.append(f"[{item.role.upper()}]: {content_str}")
             transcript = "\n".join(transcript_lines)
             
-            # Boot up Agent B in the background
-            asyncio.create_task(run_execution_agent(transcript, final_state))
+            # Boot up Agent B in the background (keep task reference via _safe_task)
+            if self.state.agent:
+                self.state.agent._safe_task(run_execution_agent(transcript, final_state))
+            else:
+                asyncio.create_task(run_execution_agent(transcript, final_state))
             
             # Allow conversation to continue or let user disconnect from UI (fallback timeout of 3 minutes)
             async def disconnect_soon():
                 await asyncio.sleep(180.0)
-                if self.state.agent._room:
+                if self.state.agent and self.state.agent._room:
                     try:
                         await self.state.agent._room.disconnect()
                     except Exception as e:
                         print(f"Room disconnect error (safe to ignore): {e}")
-            asyncio.create_task(disconnect_soon())
+            if self.state.agent:
+                self.state.agent._safe_task(disconnect_soon())
+            else:
+                asyncio.create_task(disconnect_soon())
 
         self.state.flow_step = FlowStep.COMPLETED
         if self.state.agent:
@@ -652,7 +759,10 @@ class AgentTurnState:
 # ── Voice Assistant ────────────────────────────────────────────────
 
 class VoiceAssistant(Agent):
-    def __init__(self, initial_state: BookingState):
+    def __init__(self, initial_state: BookingState, gather_tools: list, all_tools: list):
+        self._state = initial_state
+        self._gather_tools = gather_tools
+        self._all_tools = all_tools
         self._room: rtc.Room | None = None
         self._session: AgentSession | None = None
         self._state_machine = AgentTurnState()
@@ -663,7 +773,21 @@ class VoiceAssistant(Agent):
         self._greeting_emitted = False
         self._pending_emit_task: asyncio.Task | None = None
         self._accumulated_transcript = ""
-        Agent.__init__(self, instructions=get_step_instructions(initial_state))
+        Agent.__init__(self, instructions=get_step_instructions(initial_state), tools=gather_tools)
+
+    async def on_user_turn_completed(self, turn_ctx: llm.ChatContext, new_message: llm.ChatMessage) -> None:
+        self._state.user_turn_seq += 1
+        msg_text = getattr(new_message, "text_content", None) or ""
+        if not msg_text and isinstance(new_message.content, list):
+            msg_text = " ".join(str(c) for c in new_message.content if isinstance(c, str))
+        elif not msg_text and isinstance(new_message.content, str):
+            msg_text = new_message.content
+        self._state.last_user_text = msg_text.strip()
+
+        if self._state.flow_step == FlowStep.AWAIT_CONFIRMATION:
+            self._state.flow_step = FlowStep.READY_TO_BOOK
+            await self.update_tools(self._all_tools)
+            await update_state_in_context(self._state)
 
     def _safe_task(self, coro) -> asyncio.Task:
         task = asyncio.ensure_future(coro)
@@ -760,10 +884,13 @@ class VoiceAssistant(Agent):
 
                 if len(buffer) > sep_len:
                     safe = len(buffer) - sep_len
-                    yieldable = clean_llm_speech(buffer[:safe])
-                    buffer = buffer[safe:]
-                    if yieldable:
-                        yield yieldable
+                    # Flush at a whitespace boundary so chunks don't split words or lose spaces
+                    flush_at = buffer.rfind(" ", 0, safe + 1)
+                    if flush_at > 0:
+                        yieldable = clean_llm_speech(buffer[:flush_at + 1], strip_edges=False)
+                        buffer = buffer[flush_at + 1:]
+                        if yieldable:
+                            yield yieldable
 
             if not sep_found and buffer.strip():
                 clean_tail = clean_llm_speech(buffer.strip())
@@ -830,10 +957,15 @@ async def entrypoint(ctx: JobContext):
     booking_state = BookingState()
     booking_state.language = language
     
-    agent = VoiceAssistant(booking_state)
-    booking_state.agent = agent
-    
     medical_tools = VoiceAgentTools(booking_state)
+    all_tools = llm.find_function_tools(medical_tools)
+    gather_tools = [
+        t for t in all_tools
+        if getattr(t, "id", None) != "hand_off_to_backend"
+        and getattr(getattr(t, "info", None), "name", None) != "hand_off_to_backend"
+    ]
+    agent = VoiceAssistant(booking_state, gather_tools=gather_tools, all_tools=all_tools)
+    booking_state.agent = agent
 
     # 2. Pass the detected language to stt and tts
     session = AgentSession(
@@ -841,7 +973,6 @@ async def entrypoint(ctx: JobContext):
         llm=create_llm(),
         tts=create_tts(language),
         vad=create_vad(),
-        tools=llm.find_function_tools(medical_tools), 
         max_tool_steps=6,
     )
 
@@ -853,7 +984,7 @@ async def entrypoint(ctx: JobContext):
 
     @session.on("user_input_transcribed")
     def on_user_input(event):
-        transcript = event.transcript.strip()
+        transcript = normalize_spoken_numbers(event.transcript.strip())
 
         if hasattr(event, "is_final"):
             is_final = event.is_final
@@ -964,7 +1095,7 @@ async def entrypoint(ctx: JobContext):
         else:
             raw = str(c)
 
-        raw = raw.strip("[]'\"")
+        raw = raw.strip()
         if not raw:
             return
 

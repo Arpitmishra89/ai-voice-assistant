@@ -53,17 +53,6 @@ _HINGLISH_TO_DEVANAGARI = {
     r'\bid\b': 'आईडी',
     r'\bsymptoms\b': 'सिम्पटम्स',
     r'\bconcern\b': 'कंसर्न',
-    r'\bok\b': 'ओके',
-    r'\bokay\b': 'ओके',
-    r'\bhello\b': 'हेलो',
-    r'\bhi\b': 'हाय',
-    r'\byes\b': 'हाँ',
-    r'\bno\b': 'नहीं',
-    r'\bplease\b': 'प्लीज',
-    r'\bthank\s+you\b': 'थैंक यू',
-    r'\bthanks\b': 'थैंक्स',
-    r'\bsorry\b': 'सॉरी',
-    r'\bhelp\b': 'हेल्प',
 }
 
 _HINGLISH_PATTERNS = [
@@ -161,8 +150,8 @@ def _ensure_env():
     if _initialized:
         return
     missing = []
-    if not os.getenv("DEEPGRAM_API_KEY"):
-        missing.append("DEEPGRAM_API_KEY")
+    if not os.getenv("DEEPGRAM_API_KEY") and not os.getenv("GROQ_API_KEY"):
+        missing.append("DEEPGRAM_API_KEY or GROQ_API_KEY")
     if not os.getenv("LIVEKIT_API_KEY"):
         missing.append("LIVEKIT_API_KEY")
     if not os.getenv("LIVEKIT_API_SECRET"):
@@ -193,13 +182,17 @@ def create_stt(language: str = "en"):
         if language == "hi":
             base_stt = deepgram.STT(
                 model="nova-2",
-                language="hi"
+                language="hi",
+                smart_format=True,
+                numerals=True,
             )
             return TransliteratingSTT(base_stt)
         else:
             return deepgram.STT(
                 model="nova-2",
-                language="en"
+                language="en",
+                smart_format=True,
+                numerals=True,
             )
     
     # Fallback to Groq STT if Deepgram key is missing

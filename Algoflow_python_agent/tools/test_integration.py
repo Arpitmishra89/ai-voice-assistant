@@ -6,11 +6,11 @@ import json
 # Add the parent directory of 'tools' to the Python path
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from agent import VoiceAgentTools
+from agent import BookingState, VoiceAgentTools
 from database.dynamodb import appointment_table, doctor_table
+from execution_agent import ExecutionTools
 
 async def run_tests():
-    from agent import BookingState
     state = BookingState()
     state.language = "en"
     tools = VoiceAgentTools(state)
@@ -18,25 +18,22 @@ async def run_tests():
     print("==================================================")
     print("TEST 1: Check existing patient lookup")
     print("==================================================")
-    # Using a known phone number that exists in your table (e.g., '8960880234')
-    exist_response = await tools.check_patient_by_phone("8960880234")
-    print(f"Lookup for 8960880234: {exist_response}")
-    exist_data = json.loads(exist_response)
-    assert exist_data["exists"] is True, "Should have found patient Tushar!"
-    assert exist_data["patientName"] == "Tushar", "Patient name should be Tushar!"
+    exist_response = await tools.check_patient_by_phone("8960880234", "2026-07-02T10:00", 28)
+    print(f"Lookup for 8960880234:\n{exist_response}")
+    assert state.is_existing is True, "Should have found patient Tushar!"
+    assert state.patient_name == "Tushar", "Patient name should be Tushar!"
     
     print("\n==================================================")
     print("TEST 2: Check new patient lookup")
     print("==================================================")
-    new_response = await tools.check_patient_by_phone("9999999999")
-    print(f"Lookup for 9999999999: {new_response}")
-    new_data = json.loads(new_response)
-    assert new_data["exists"] is False, "Should not have found any patient for 9999999999!"
+    new_response = await tools.check_patient_by_phone("9999999999", "2026-07-02T10:00", 25)
+    print(f"Lookup for 9999999999:\n{new_response}")
+    assert state.is_existing is False, "Should not have found any patient for 9999999999!"
+    assert state.age == 25, "Age should be preserved for new patients!"
     
     print("\n==================================================")
     print("TEST 3: Finding an available doctor by concern")
     print("==================================================")
-    # This maps to Cardiology (Dr. Ramesh Kumar) or Orthopedics (Dr. Tushar Mehta)
     doctor_response = await tools.check_doctor("I have chest pain")
     print(f"Doctor Availability Response:\n{doctor_response}")
     
@@ -47,18 +44,19 @@ async def run_tests():
     print(f"\nDr. Ramesh Kumar's initial slots count: {initial_slots} ({dr_ramesh['available_slots']})")
     
     print("\n==================================================")
-    print("TEST 4: Booking appointment for an existing patient")
+    print("TEST 4: Booking appointment via ExecutionTools")
     print("==================================================")
-    booking_time = dr_ramesh["available_slots"][0] # Take the first slot
+    booking_time = dr_ramesh["available_slots"][0]
     print(f"Booking slot: {booking_time}")
     
-    book_response = await tools.save_appointment(
-        patient_name=exist_data["patientName"],
+    exec_tools = ExecutionTools({"doctor_name": "Dr. Ramesh Kumar"})
+    book_response = await exec_tools.commit_booking_to_db(
+        patient_name="Tushar",
         contact_number="8960880234",
         concern="Routine Cardiology Checkup",
         appointment_time=booking_time,
         doctor_name="Dr. Ramesh Kumar",
-        patient_id=exist_data["patientId"]
+        patient_id=state.patient_id,
     )
     print(f"Booking output: {book_response}")
     

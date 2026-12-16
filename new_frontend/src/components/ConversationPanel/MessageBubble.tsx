@@ -7,6 +7,18 @@ interface MessageBubbleProps {
   message: Message;
 }
 
+const ONES: Record<string, number> = {
+  zero: 0, oh: 0, one: 1, two: 2, three: 3, four: 4,
+  five: 5, six: 6, seven: 7, eight: 8, nine: 9,
+  ten: 10, eleven: 11, twelve: 12, thirteen: 13, fourteen: 14,
+  fifteen: 15, sixteen: 16, seventeen: 17, eighteen: 18, nineteen: 19,
+};
+
+const TENS: Record<string, number> = {
+  twenty: 20, thirty: 30, forty: 40, fifty: 50,
+  sixty: 60, seventy: 70, eighty: 80, ninety: 90,
+};
+
 function formatMessageContent(text: string): string {
   const numberWords: Record<string, string> = {
     'zero': '0', 'one': '1', 'two': '2', 'three': '3', 'four': '4',
@@ -14,10 +26,38 @@ function formatMessageContent(text: string): string {
     'oh': '0'
   };
 
-  // Only convert runs of 3+ consecutive number words (e.g. dictated phone numbers)
-  // so ordinary English words like "one", "two", or "oh" are not corrupted.
+  // 1. Convert compound numbers like "twenty two" / "twenty-two" -> "22"
+  let result = text.replace(
+    /\b(twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)[\s-]+(one|two|three|four|five|six|seven|eight|nine)\b/gi,
+    (_, tensWord: string, onesWord: string) => {
+      const t = TENS[tensWord.toLowerCase()] ?? 0;
+      const o = ONES[onesWord.toLowerCase()] ?? 0;
+      return String(t + o);
+    },
+  );
+
+  // 2. Convert standalone single-number utterances (e.g., "Twenty.", "Eighteen.") or age phrases
+  const trimmedMatch = result.trim().match(/^([a-z]+(?:[\s-]+[a-z]+)?)([.?!]*)$/i);
+  if (trimmedMatch) {
+    const wordKey = (trimmedMatch[1] ?? '').toLowerCase();
+    const punct = trimmedMatch[2] ?? '';
+    const val = ONES[wordKey] ?? TENS[wordKey];
+    if (val !== undefined) {
+      return `${val}${punct}`;
+    }
+  }
+
+  result = result.replace(
+    /\b(age\s+(?:is\s+)?|i\s+am\s+|i'm\s+)(zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)\b/gi,
+    (_, prefix: string, numWord: string) => {
+      const val = ONES[numWord.toLowerCase()] ?? TENS[numWord.toLowerCase()];
+      return val !== undefined ? `${prefix}${val}` : `${prefix}${numWord}`;
+    },
+  );
+
+  // 3. Convert runs of 3+ consecutive single-digit words (e.g. dictated phone numbers)
   const digitSequenceRegex = /\b(?:zero|one|two|three|four|five|six|seven|eight|nine|oh)(?:\s+(?:zero|one|two|three|four|five|six|seven|eight|nine|oh)){2,}\b/gi;
-  let result = text.replace(digitSequenceRegex, (match) =>
+  result = result.replace(digitSequenceRegex, (match) =>
     match
       .trim()
       .split(/\s+/)

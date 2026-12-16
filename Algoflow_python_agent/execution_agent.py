@@ -27,8 +27,23 @@ class ExecutionTools:
         print(f"\n[AGENT B] Committing appointment to DynamoDB for {patient_name}...")
         
         # 1. Match doctor name to database records
-        matched_doctor = None
-        p_doc_clean = doctor_name.lower().replace("डॉ.", "").replace("dr.", "").strip()
+        def _find_matching_doctor(doctors_list: list[dict], candidate_names: list[str]) -> dict | None:
+            for candidate in candidate_names:
+                if not candidate:
+                    continue
+                p_doc_clean = candidate.lower().replace("डॉ.", "").replace("dr.", "").strip()
+                for d in doctors_list:
+                    d_name = d.get("doctor_name", "").lower()
+                    if (
+                        d_name == p_doc_clean
+                        or p_doc_clean in d_name
+                        or d_name in p_doc_clean
+                        or ("सुमित" in p_doc_clean and "sumit" in d_name)
+                    ):
+                        return d
+            return None
+
+        candidates = [doctor_name, str(self.final_state.get("doctor_name") or "")]
         try:
             doctors = []
             response = await asyncio.to_thread(doctor_table.scan)
@@ -36,28 +51,12 @@ class ExecutionTools:
             while 'LastEvaluatedKey' in response:
                 response = await asyncio.to_thread(doctor_table.scan, ExclusiveStartKey=response['LastEvaluatedKey'])
                 doctors.extend(response.get("Items", []))
-            for d in doctors:
-                d_name = d.get("doctor_name", "").lower()
-                if (d_name == p_doc_clean or 
-                    p_doc_clean in d_name or 
-                    d_name in p_doc_clean or 
-                    ("सुमित" in p_doc_clean and "sumit" in d_name) or
-                    ("sumit" in p_doc_clean and "sumit" in d_name)):
-                    matched_doctor = d
-                    break
         except Exception as scan_err:
             print(f"[AGENT B] DynamoDB scan error ({scan_err}), matching from local seed doctors.")
             from tools.doctor_tools import _LOCAL_DOCTORS
             doctors = _LOCAL_DOCTORS
-            for d in doctors:
-                d_name = d.get("doctor_name", "").lower()
-                if (d_name == p_doc_clean or 
-                    p_doc_clean in d_name or 
-                    d_name in p_doc_clean or 
-                    ("सुमित" in p_doc_clean and "sumit" in d_name) or
-                    ("sumit" in p_doc_clean and "sumit" in d_name)):
-                    matched_doctor = d
-                    break
+
+        matched_doctor = _find_matching_doctor(doctors, candidates)
 
         if not matched_doctor:
             print(f"[AGENT B ERROR] Could not find doctor matching {doctor_name}")
@@ -70,15 +69,10 @@ class ExecutionTools:
         # 3. Find the doctor slot and remove it from availability
         matched_slot = None
         available_slots = matched_doctor.get("available_slots", [])
-        
-        # Attempt loose matching on the time format
+        normalized_appt = appointment_time.strip()[:16]
+
         for slot in available_slots:
-            if slot == appointment_time:
-                matched_slot = slot
-                break
-            
-            # Simple fallback check if date/hour matches
-            if appointment_time[:13] in slot:
+            if slot == appointment_time or slot[:16] == normalized_appt:
                 matched_slot = slot
                 break
 
@@ -174,10 +168,8 @@ class ExecutionTools:
             print(f"Record: {new_record}\n")
             return "SUCCESS"
         except Exception as e:
-            print(f"[AGENT B] DynamoDB put_item unavailable ({e}). Storing in local demo storage.")
-            print(f"\n--- [AGENT B] SUCCESS: APPOINTMENT STORED (Local Demo) ---")
-            print(f"Record: {new_record}\n")
-            return "SUCCESS"
+            print(f"[AGENT B ERROR] DynamoDB put_item failed ({e}).")
+            return f"Error: Failed to store appointment in DynamoDB ({e})."
 
 async def run_execution_agent(transcript: str, final_state: dict):
     print("\n--- [AGENT B] Booting Execution Agent ---")
@@ -222,7 +214,10 @@ TRANSCRIPT OF CALL:
                     
                 safe_keys = ["patient_name", "contact_number", "concern", "appointment_time", "doctor_name", "patient_id", "age"]
                 safe_args = {k: v for k, v in args.items() if k in safe_keys}
-                await exec_tools.commit_booking_to_db(**safe_args)
+                result = await exec_tools.commit_booking_to_db(**safe_args)
+                if result != "SUCCESS":
+                    print(f"[AGENT B] commit_booking_to_db returned non-success: {result}")
+                    return
                 
         print(f"[AGENT B] Processed. LLM output attached.")
     except Exception as e:
