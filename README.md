@@ -72,5 +72,3 @@ npm run dev
 6.  **Patient Verification (Tool Call):** Looks up patient history via phone number.
 7.  **Finalization & Hand-off:** Saves the appointment into DynamoDB, finalizes the session, and triggers a graceful shutdown of the conversational loop.
 
----
-*Developed by the AlgoFlow Team.*

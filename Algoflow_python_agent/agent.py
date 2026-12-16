@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from dotenv import load_dotenv
+load_dotenv()
+
 import asyncio
 import json
 import re
@@ -29,8 +31,6 @@ from livekit import rtc
 
 from execution_agent import run_execution_agent
 from ai_clients import create_llm, create_stt, create_tts, create_vad
-
-load_dotenv()
 
 server = AgentServer()
 
@@ -75,11 +75,26 @@ class TurnLogger:
 RESULT_SEPARATOR = "<<RESULT>>"
 
 
+def clean_llm_speech(text: str) -> str:
+    if not text:
+        return ""
+    # 1. Remove parenthetical stage directions like (Waiting for user response), (pauses), etc.
+    text = re.sub(r'\s*\([^)]*(?:waiting|response|pause|reply|user|patient|listen|silent)[^)]*\)', '', text, flags=re.IGNORECASE)
+    # 2. Remove leaked chain-of-thought and internal monologue (e.g. "We need to continue after they give age.")
+    text = re.sub(r'\s*(?:(?:we|i)\s+(?:need\s+to|have\s+to|must|should|will\s+now)\s+[^.?!]+[.?!]?|next\s+step\s+is\s+[^.?!]+[.?!]?|note:\s*[^.?!]+[.?!]?)', '', text, flags=re.IGNORECASE)
+    # 3. Fix missing spaces between sentences (e.g. "?What" -> "? What", ".Could" -> ". Could")
+    text = re.sub(r'([.?!])([A-Za-z])', r'\1 \2', text)
+    # 4. Deduplicate consecutive duplicate questions or sentences (e.g. "Which slot do you prefer? Which slot do you prefer?")
+    text = re.sub(r'([^.?!]+[.?!])(?:\s+\1)+', r'\1', text, flags=re.IGNORECASE)
+    # 5. Clean up extra whitespace
+    return re.sub(r'\s+', ' ', text).strip()
+
+
 def split_response(text: str) -> tuple[str, dict | None]:
     if RESULT_SEPARATOR not in text:
-        return text.strip(), None
+        return clean_llm_speech(text.strip()), None
     parts = text.split(RESULT_SEPARATOR, 1)
-    spoken = parts[0].strip()
+    spoken = clean_llm_speech(parts[0].strip())
     raw_json = re.sub(r'^```json\s*', '', parts[1].strip(), flags=re.IGNORECASE)
     raw_json = re.sub(r'\s*```$', '', raw_json)
     try:
@@ -131,19 +146,74 @@ def get_step_instructions(state: BookingState) -> str:
     
     base_prompt = f"""You are Priya, a hospital receptionist. Respond in {lang}. Keep conversational replies short (1-2 sentences), but DO NOT truncate important data like the list of available doctor slots. ONE question per turn. No markdown/lists/asterisks.
 
-RULES:
-- All tool arguments MUST be in English/ASCII. Translate symptoms, transliterate names.
-- Speak dates as digits + month (e.g. "2 July" not "दूसरी जुलाई").
-- Always write numbers (like phone numbers) as digits (e.g. 8765404094), do NOT spell them out.
-- You MUST follow the instructions for your CURRENT STEP exactly. Do not jump ahead.
-- NEVER ask for the patient's name, age, phone number, or the doctor's name UNLESS your CURRENT STEP explicitly tells you to do so. The doctor will be determined automatically based on symptoms.
+MANDATORY CONVERSATION GUARDRAILS (ALL STEPS):
+1. STRICT ONE-QUESTION LIMIT: Ask ONLY ONE question per turn. NEVER ask multiple questions or combine different steps in the same message.
+2. NO STEP JUMPING: You must NEVER jump ahead to future steps. Wait for the caller to respond before proceeding.
+3. NEVER REPEAT: Do NOT repeat sentences or questions within the same message (e.g. asking 'Which slot do you prefer?' twice is strictly prohibited).
+4. NO STAGE DIRECTIONS: NEVER include parenthetical text like '(Waiting for user response)', '(pauses)', '(smiling)', etc.
+5. CLEAN INPUTS: All tool arguments must be in English/ASCII. Translate symptoms, transliterate names.
+6. SPOKEN DATES & DIGITS: Speak dates as day + month (e.g. "3 July"). Write phone numbers as digits (e.g. 8765404094), never spell them out.
+7. PRIMARY SYMPTOM: If multiple symptoms are mentioned, pick the most acute one and call 'check_doctor'. Do not ask the user to choose.
+8. NEVER GUESS DETAILS: Do NOT guess patient phone number, age, name, or chosen slot. Always obtain them from the user before calling tools.
+9. NO AUTO-CONFIRM: NEVER call 'hand_off_to_backend' until the user has explicitly confirmed the booking with 'yes', 'confirm', or 'book it'.
+10. NO INTERNAL MONOLOGUE: Speak ONLY direct dialogue meant for the caller. NEVER speak internal thoughts, instructions, or meta-rationale (e.g. NEVER say 'We need to continue after...', 'I will now call...', or 'Next step is...').
 
-=== CURRENT STEP ===
+=== CURRENT STEP & INSTRUCTIONS ===
 """
 
+    if state.language == "hi":
+        gather_info = (
+            "चरण 1 - लक्षण पूछना:\n"
+            "- यदि उपयोगकर्ता अपॉइंटमेंट के लिए कहे, तो केवल पूछें: 'आपकी मुख्य समस्या या लक्षण क्या हैं?' और रुक जाएं।\n"
+            "- जब तक वे अपना लक्षण न बताएं, 'check_doctor' कॉल न करें।\n\n"
+            "चरण 2 - डॉक्टर और स्लॉट बताना:\n"
+            "- लक्षण मिलने पर 'check_doctor' कॉल करें।\n"
+            "- डॉक्टर का नाम, फीस और सभी उपलब्ध स्लॉट्स बोलकर बताएं।\n"
+            "- केवल पूछें: 'आप कौन सा समय पसंद करेंगे?' और तुरंत रुक जाएं।\n"
+            "- गार्डरेल: इस टर्न में फोन नंबर, उम्र या नाम बिल्कुल न पूछें। यूजर के स्लॉट चुनने की प्रतीक्षा करें।\n\n"
+            "चरण 3 - संपर्क विवरण मांगना:\n"
+            "- जब यूजर स्लॉट बता दे, तो कहें: 'कृपया अपना 10 अंकों का मोबाइल नंबर और अपनी उम्र बताएं?' और रुक जाएं।\n"
+            "- गार्डरेल: अभी नाम न पूछें। फोन नंबर और उम्र की प्रतीक्षा करें।\n\n"
+            "चरण 4 - मरीज की पहचान:\n"
+            "- 10 अंकों का नंबर और उम्र मिलने पर 'check_patient_by_phone' कॉल करें।\n"
+            "- यदि मौजूदा मरीज हैं: नाम से स्वागत करें ('नमस्ते [नाम] जी!'), विवरण दोहराएं, और केवल पूछें: 'क्या मैं इस अपॉइंटमेंट की पुष्टि कर दूँ?' और रुक जाएं।\n"
+            "- यदि नए मरीज हैं: केवल पूछें: 'चूंकि यह आपकी पहली मुलाकात है, क्या मैं आपका पूरा नाम जान सकती हूँ?' और रुक जाएं।\n\n"
+            "चरण 5 - नए मरीज का नाम सहेजना:\n"
+            "- जब नया मरीज नाम बताए, तो 'save_patient_name' कॉल करें। विवरण दोहराएं और पूछें: 'क्या मैं इस अपॉइंटमेंट की पुष्टि कर दूँ?' और रुक जाएं।\n\n"
+            "चरण 6 - अंतिम पुष्टि और बैकएंड हैंडऑफ:\n"
+            "- जब यूजर पुष्टि करे ('हाँ', 'कर दो'), तब 'hand_off_to_backend' कॉल करें।\n"
+            "- कहें: 'आपका अपॉइंटमेंट बुक हो गया है और डिटेल्स एसएमएस द्वारा भेज दी गई हैं। धन्यवाद!' और रुक जाएं।"
+        )
+        completed_step = "The booking is complete. Say goodbye politely in Hindi."
+    else:
+        gather_info = (
+            "STEP 1 - SYMPTOM INTAKE:\n"
+            "- If user says they want an appointment, ask ONLY: 'What is your main health concern or symptom?' and STOP SPEAKING.\n"
+            "- Do NOT call 'check_doctor' until they provide an actual health symptom.\n\n"
+            "STEP 2 - DOCTOR & SLOTS PRESENTATION:\n"
+            "- When user provides a symptom, call 'check_doctor'.\n"
+            "- When 'check_doctor' returns: Speak the doctor's name, consultation fee, and list EVERY available slot in full using spoken text.\n"
+            "- End your response with ONLY: 'Which slot do you prefer?' and STOP SPEAKING IMMEDIATELY.\n"
+            "- GUARDRAIL: Do NOT ask for phone number, age, or name in this turn. Wait for the user to choose their slot.\n\n"
+            "STEP 3 - CONTACT DETAILS INTAKE:\n"
+            "- When user specifies their chosen slot (e.g. '10 to 11 am'), acknowledge it and ask ONLY: 'May I have your 10-digit phone number and your age, please?' and STOP SPEAKING.\n"
+            "- GUARDRAIL: Do NOT ask for patient name yet (existing members are identified by phone number). Wait for phone and age.\n\n"
+            "STEP 4 - PATIENT LOOKUP & ROUTING:\n"
+            "- When user gives their 10-digit phone number and age, call 'check_patient_by_phone'.\n"
+            "- If EXISTING patient: Welcome them back by name (e.g. 'Welcome back Tushar!'). Summarize their appointment (Doctor, Date, Slot, Fee). Ask ONLY: 'Would you like me to confirm this booking?' and STOP SPEAKING.\n"
+            "- If NEW patient: Say: 'Since this is your first visit, may I have your full name, please?' and STOP SPEAKING. Wait for their name.\n\n"
+            "STEP 5 - NEW PATIENT REGISTRATION:\n"
+            "- When new patient provides their name, call 'save_patient_name'.\n"
+            "- Summarize the appointment for them and ask ONLY: 'Would you like me to confirm this booking?' and STOP SPEAKING.\n\n"
+            "STEP 6 - BOOKING CONFIRMATION & HANDOFF:\n"
+            "- When user confirms with 'yes', 'confirm', or 'book it', call 'hand_off_to_backend'.\n"
+            "- Say: 'Your appointment is confirmed and details will be sent via SMS. Have a great day!' and STOP SPEAKING. Do NOT ask any more questions."
+        )
+        completed_step = "The booking is complete. Say goodbye politely in English."
+
     step_prompts = {
-        FlowStep.GATHER_INFO: "1. You have already greeted the user with 'मैं आपकी क्या मदद कर सकती हूँ?'. Do NOT greet them again.\n2. When the user says they want an appointment, ask them exactly 'आपकी मुख्य समस्या क्या है?' AND STOP. Do NOT call 'check_doctor' until they reply with their actual symptom.\n3. Once they explicitly tell you their symptom, call 'check_doctor'. DO NOT ask which doctor they want to see.\n4. CRITICAL: When 'check_doctor' returns data, YOU MUST list EVERY single available slot out loud to the user in full. NEVER truncate the slots. NEVER ask them to pick a slot without speaking all slots first.\n5. Ask them which slot they prefer.\n6. After they pick, ask for their 10-digit phone number AND their age.\n7. Call 'check_patient_by_phone'.\n8. If patient is new, ask for their name. Once they provide their name, immediately call 'save_patient_name'. Gather any missing details (name, age, concern, slot, phone). DO NOT ask for the doctor's name, you already have it. Once you have everything, ask them to confirm the booking.\n9. Call 'hand_off_to_backend'.",
-        FlowStep.COMPLETED: "The booking is complete. Say goodbye politely."
+        FlowStep.GATHER_INFO: gather_info,
+        FlowStep.COMPLETED: completed_step,
     }
 
     return base_prompt + step_prompts.get(state.flow_step, "")
@@ -188,7 +258,7 @@ async def update_state_in_context(state: BookingState):
         ctx.items.insert(1, state_msg)
         print(f"[SYSTEM] Inserted dynamic state in context at index 1.")
         
-    max_history_items = 4  # keep last 2 turns of active conversation history (4 messages) to prevent Groq rate limits
+    max_history_items = 12  # keep last 6 turns of active conversation history for multi-round demo
     if len(ctx.items) > (2 + max_history_items):
         ctx.items = ctx.items[:2] + ctx.items[-(max_history_items):]
         print(f"[SYSTEM] Pruned conversation history (sliding window).")
@@ -257,11 +327,6 @@ class VoiceAgentTools:
         if concern.lower().strip() in dummy_concerns:
             return "Error: Patient has not provided a specific medical symptom yet. You MUST ask the patient what their chief medical condition or symptom is. Do NOT call this tool again until they provide a valid symptom."
 
-        if self.state.agent and self.state.agent._session:
-            filler = "मैं डॉक्टर की उपलब्धता चेक कर रही हूँ..." if self.language == "hi" else "Let me check for an available doctor..."
-            self.state.agent._session.say(filler)
-            asyncio.create_task(self.state.agent.emit_assistant_message(filler))
-        
         # Validate concern contains only English (ASCII) characters
         if not all(ord(c) < 128 for c in concern):
             return "Error: The concern contains non-English characters. You must translate the concern to English (e.g. 'headache' instead of 'सिर दर्द') before calling this tool."
@@ -281,8 +346,8 @@ class VoiceAgentTools:
                 f"Doctor Found: {doctor['doctor_name']} (Specialization: {doctor['specialization']})\n"
                 f"Consultation Fee: {doctor['fee']} INR\n"
                 f"Available Slots: {slots_str}\n"
-                f"CRITICAL INSTRUCTION: You MUST speak the doctor's name, fee, AND list EVERY SINGLE slot out loud to the user using the 'Spoken' text (e.g. 'slots are 10 to 11'). Do NOT speak the ID out loud. Do NOT ask what time they want without listing the exact slots first.\n"
-                f"SECOND CRITICAL INSTRUCTION: When you call `hand_off_to_backend` later, you MUST pass the raw ID (e.g. '2026-07-02T10:00') as the appointment_time argument, NEVER the spoken text."
+                f"SPEAKING INSTRUCTION: In your reply, speak the doctor's name, fee, and list EVERY single available slot using the 'Spoken' text. Conclude by asking ONLY: 'Which slot do you prefer?' and STOP SPEAKING. Do NOT ask for phone number, age, or patient name yet! Do NOT combine steps. Wait for the patient's reply.\n"
+                f"BACKEND INSTRUCTION: When you call `hand_off_to_backend` later, you MUST pass the raw ID (e.g. '2026-07-02T10:00') as the appointment_time argument, NEVER the spoken text."
             )
         
         # Fallback to general physician if specialist is missing or fully booked
@@ -297,26 +362,22 @@ class VoiceAgentTools:
                 f"No specific specialist found or they were fully booked. General Physician Found: {fallback_doc['doctor_name']}\n"
                 f"Consultation Fee: {fallback_doc['fee']} INR\n"
                 f"Available Slots: {slots_str}\n"
-                f"CRITICAL INSTRUCTION: You MUST speak the general physician's name, fee, AND list EVERY SINGLE slot out loud to the user using the 'Spoken' text (e.g. 'slots are 10 to 11'). Do NOT speak the ID out loud. Do NOT ask what time they want without listing the exact slots first.\n"
-                f"SECOND CRITICAL INSTRUCTION: When you call `hand_off_to_backend` later, you MUST pass the raw ID (e.g. '2026-07-02T10:00') as the appointment_time argument, NEVER the spoken text."
+                f"SPEAKING INSTRUCTION: In your reply, speak the general physician's name, fee, and list EVERY single available slot using the 'Spoken' text. Conclude by asking ONLY: 'Which slot do you prefer?' and STOP SPEAKING. Do NOT ask for phone number, age, or patient name yet! Do NOT combine steps. Wait for the patient's reply.\n"
+                f"BACKEND INSTRUCTION: When you call `hand_off_to_backend` later, you MUST pass the raw ID (e.g. '2026-07-02T10:00') as the appointment_time argument, NEVER the spoken text."
             )
             
         return "Tell the patient no doctor is available for their concern at this moment, as all slots are fully booked."
 
     @llm.function_tool(
-        description="Check database for existing patient record based on contact number. The contact_number MUST be passed as numeric digits only (e.g., '9876543210'). Do NOT pass English words. You must also pass the patient's age and the chosen appointment slot ID."
+        description="Check database for existing patient record based on contact number. The contact_number MUST be passed as numeric digits only (e.g., '9876543210'). Do NOT pass English words. If age is known, pass patient_age (integer); if not provided yet, pass 0. You must also pass the chosen appointment slot ID."
     )
-    async def check_patient_by_phone(self, contact_number: str, patient_age: int, chosen_slot: str) -> str:
+    async def check_patient_by_phone(self, contact_number: str, chosen_slot: str, patient_age: int = 0) -> str:
         """Check if a patient exists in the database by phone number."""
-        self.state.age = patient_age
+        if patient_age > 0:
+            self.state.age = patient_age
         self.state.appointment_time = chosen_slot
         masked_phone = f"XXXXXX{contact_number[-4:]}" if len(contact_number) >= 4 else "XXXX"
         print(f"\n[SYSTEM TOOL] Checking if patient exists with phone: {masked_phone}...")
-        if self.state.agent and self.state.agent._session:
-            filler = "कृपया लाइन पर रहें, मैं आपकी डिटेल्स चेक कर रही हूँ..." if self.language == "hi" else "Please hold on while I check your details..."
-            self.state.agent._session.say(filler)
-            asyncio.create_task(self.state.agent.emit_assistant_message(filler))
-        
         # Normalize the phone number (digits only, extract last 10 digits)
         digits = "".join(c for c in contact_number if c.isdigit())
         if len(digits) == 11 and digits.startswith('0'):
@@ -330,8 +391,8 @@ class VoiceAgentTools:
         self.state.phone_number = digits
         self.state.potential_match = None  # Reset on number change
 
+        items = []
         try:
-            items = []
             response = await asyncio.to_thread(
                 appointment_table.scan,
                 FilterExpression=Attr('patientMobile').eq(digits)
@@ -344,6 +405,19 @@ class VoiceAgentTools:
                     ExclusiveStartKey=response['LastEvaluatedKey']
                 )
                 items.extend(response.get("Items", []))
+        except Exception as e:
+            print(f"[DB INFO] DynamoDB appointment scan unavailable ({e}). Checking local demo records.")
+            if digits == "8960880234":
+                items = [{
+                    "patientName": "Tushar",
+                    "patientId": "patientId_demo123",
+                    "patientMobile": "8960880234",
+                    "age": 28,
+                    "createdAt": "2026-06-16T18:00:00"
+                }]
+            else:
+                items = []
+        try:
             
             if items:
                 # Sort items by createdAt to find the most recent one
@@ -367,11 +441,26 @@ class VoiceAgentTools:
                 if self.state.agent:
                     await update_state_in_context(self.state)
                     
-                return (
-                    f"Patient Found (Existing Member). Name: {patient_name}, ID: {patient_id}, Age: {self.state.age}\n"
-                    f"CRITICAL INSTRUCTION: You MUST greet the patient by their name (e.g. 'Welcome back {patient_name}'). "
-                    f"Then, check if you have all their details (concern, doctor, slot). If so, ask them to confirm the booking."
-                )
+                slot_disp = self._format_slot(self.state.appointment_time) if self.state.appointment_time else "the selected slot"
+                doc_name = self.state.doctor_name or "the doctor"
+                if self.language == "hi":
+                    return (
+                        f"Patient Found (Existing Member). Name: {patient_name}, ID: {patient_id}, Age: {self.state.age}\n"
+                        f"STEP GUARDRAILS:\n"
+                        f"1. Greet: 'नमस्ते {patient_name} जी, स्वागत है!'.\n"
+                        f"2. Summarize: {doc_name} के साथ {slot_disp} पर अपॉइंटमेंट।\n"
+                        f"3. Ask ONLY: 'क्या मैं इस अपॉइंटमेंट की पुष्टि कर दूँ?' and STOP SPEAKING.\n"
+                        f"4. PROHIBITED: Do NOT call 'hand_off_to_backend' yet. You MUST wait for the user to explicitly say yes/confirm."
+                    )
+                else:
+                    return (
+                        f"Patient Found (Existing Member). Name: {patient_name}, ID: {patient_id}, Age: {self.state.age}\n"
+                        f"STEP GUARDRAILS:\n"
+                        f"1. Greet: 'Welcome back {patient_name}!'.\n"
+                        f"2. Summarize: Appointment with {doc_name} on {slot_disp}.\n"
+                        f"3. Ask ONLY: 'Would you like me to confirm this booking?' and STOP SPEAKING.\n"
+                        f"4. PROHIBITED: Do NOT call 'hand_off_to_backend' yet. You MUST wait for the user to explicitly confirm ('yes', 'confirm', 'book it')."
+                    )
             else:
                 self.state.is_existing = False
                 self.state.patient_name = None
@@ -382,10 +471,20 @@ class VoiceAgentTools:
                 if self.state.agent:
                     await update_state_in_context(self.state)
                     
-                return (
-                    f"Patient Not Found. They are a new member.\n"
-                    f"CRITICAL INSTRUCTION: You MUST ask the patient for their full name to complete the registration."
-                )
+                if self.language == "hi":
+                    return (
+                        f"Patient Not Found. They are a new member.\n"
+                        f"STEP GUARDRAILS:\n"
+                        f"1. Ask ONLY: 'चूंकि यह आपकी पहली मुलाकात है, क्या मैं आपका पूरा नाम जान सकती हूँ?' and STOP SPEAKING.\n"
+                        f"2. PROHIBITED: Do NOT ask to confirm booking yet. Do NOT ask for doctor or slot again. Wait for the user to provide their full name."
+                    )
+                else:
+                    return (
+                        f"Patient Not Found. They are a new member.\n"
+                        f"STEP GUARDRAILS:\n"
+                        f"1. Ask ONLY: 'Since this is your first visit, may I have your full name, please?' and STOP SPEAKING.\n"
+                        f"2. PROHIBITED: Do NOT ask to confirm booking yet. Do NOT ask for doctor or slot again. Wait for the user to provide their full name."
+                    )
         except Exception as e:
             print(f"Error checking patient by phone: {e}")
             return f"Error connecting to database: {e}. Assume patient is new and ask for their full name."
@@ -398,7 +497,25 @@ class VoiceAgentTools:
         self.state.patient_name = patient_name
         if self.state.agent:
             await update_state_in_context(self.state)
-        return f"Patient name '{patient_name}' saved successfully. You may now proceed."
+            
+        slot_disp = self._format_slot(self.state.appointment_time) if self.state.appointment_time else "the selected slot"
+        doc_name = self.state.doctor_name or "the doctor"
+        if self.language == "hi":
+            return (
+                f"Patient name '{patient_name}' saved successfully.\n"
+                f"STEP GUARDRAILS:\n"
+                f"1. Summarize: {patient_name} जी के लिए {doc_name} के साथ {slot_disp} पर अपॉइंटमेंट।\n"
+                f"2. Ask ONLY: 'क्या मैं इस अपॉइंटमेंट की पुष्टि कर दूँ?' and STOP SPEAKING.\n"
+                f"3. PROHIBITED: Do NOT call 'hand_off_to_backend' yet. You MUST wait for the user to confirm ('हाँ', 'कर दो')."
+            )
+        else:
+            return (
+                f"Patient name '{patient_name}' saved successfully.\n"
+                f"STEP GUARDRAILS:\n"
+                f"1. Summarize: Appointment for {patient_name} with {doc_name} on {slot_disp}.\n"
+                f"2. Ask ONLY: 'Would you like me to confirm this booking?' and STOP SPEAKING.\n"
+                f"3. PROHIBITED: Do NOT call 'hand_off_to_backend' yet. You MUST wait for the user to confirm ('yes', 'confirm', 'book it')."
+            )
 
     @llm.function_tool(
         description="Finalize the booking by handing off the collected data to the backend. Call this ONLY when you have collected all required information and the patient has explicitly said 'yes' to confirm. IMPORTANT: You MUST pass the raw Slot ID (e.g. '2026-07-02T10:00') into the 'appointment_slot_id' parameter. NEVER pass spoken text here."
@@ -452,11 +569,6 @@ class VoiceAgentTools:
         }
 
         if self.state.agent and self.state.agent._session:
-            # We trigger the speech
-            msg = "आपका अपॉइंटमेंट बुक हो गया है। आपको जल्दी ही एसएमएस द्वारा डिटेल्स मिल जाएँगी।" if self.language == "hi" else "Your booking is confirmed and details regarding your booking will be sent via sms."
-            self.state.agent._session.say(msg)
-            asyncio.create_task(self.state.agent.emit_assistant_message(msg))
-            
             # Fetch transcript history
             ctx = self.state.agent._session.history
             transcript_lines = []
@@ -469,9 +581,9 @@ class VoiceAgentTools:
             # Boot up Agent B in the background
             asyncio.create_task(run_execution_agent(transcript, final_state))
             
-            # End the call in 10 seconds to let TTS finish
+            # Allow conversation to continue or let user disconnect from UI (fallback timeout of 3 minutes)
             async def disconnect_soon():
-                await asyncio.sleep(10.0)
+                await asyncio.sleep(180.0)
                 if self.state.agent._room:
                     try:
                         await self.state.agent._room.disconnect()
@@ -483,7 +595,17 @@ class VoiceAgentTools:
         if self.state.agent:
             await update_state_in_context(self.state)
             
-        return "System has handed off the data to the backend successfully. Do not say anything else, the call will end automatically."
+        closing_msg = (
+            "आपका अपॉइंटमेंट बुक हो गया है और डिटेल्स एसएमएस द्वारा भेज दी गई हैं। हमसे संपर्क करने के लिए धन्यवाद, आपका दिन शुभ हो!"
+            if self.language == "hi" else
+            "Your appointment is confirmed and details will be sent via SMS. Thank you for choosing us, have a wonderful day!"
+        )
+        return (
+            f"Booking handed off to backend successfully.\n"
+            f"STEP GUARDRAILS:\n"
+            f"1. Say: '{closing_msg}' and STOP SPEAKING.\n"
+            f"2. PROHIBITED: Do NOT ask any more questions. Do NOT say 'Okay'. Call is completed."
+        )
 
 
 # ── Agent State ────────────────────────────────────────────────────
@@ -622,8 +744,9 @@ class VoiceAssistant(Agent):
                     raw_json = buffer[idx + sep_len:].strip()
 
                     if spoken:
-                        self._safe_task(self.emit_assistant_message(spoken, is_final=False))
-                        yield spoken
+                        clean_sp = clean_llm_speech(spoken)
+                        if clean_sp:
+                            yield clean_sp
 
                     raw_json = re.sub(r'^```json\s*', '', raw_json, flags=re.IGNORECASE)
                     raw_json = re.sub(r'\s*```$', '', raw_json)
@@ -637,20 +760,21 @@ class VoiceAssistant(Agent):
 
                 if len(buffer) > sep_len:
                     safe = len(buffer) - sep_len
-                    yieldable = buffer[:safe]
+                    yieldable = clean_llm_speech(buffer[:safe])
                     buffer = buffer[safe:]
                     if yieldable:
-                        accumulated_spoken += yieldable
-                        self._safe_task(self.emit_assistant_message(accumulated_spoken, is_final=False))
                         yield yieldable
 
             if not sep_found and buffer.strip():
-                accumulated_spoken += buffer.strip()
-                self._safe_task(self.emit_assistant_message(accumulated_spoken, is_final=False))
-                yield buffer.strip()
+                clean_tail = clean_llm_speech(buffer.strip())
+                if clean_tail:
+                    yield clean_tail
 
-        async for chunk in super().tts_node(_stream(), model_settings):  # type: ignore[arg-type]
-            yield chunk
+        try:
+            async for chunk in super().tts_node(_stream(), model_settings):  # type: ignore[arg-type]
+                yield chunk
+        except Exception as e:
+            print(f"[AGENT] TTS generation frame warning (handled safely): {e}")
 
 
 # ── Entrypoint ─────────────────────────────────────────────────────
@@ -781,7 +905,7 @@ async def entrypoint(ctx: JobContext):
                 agent._pending_emit_task.cancel()
 
             async def _debounced_emit():
-                await asyncio.sleep(1.8)  # wait 1.8s for more speech segments
+                await asyncio.sleep(0.8)  # wait 0.8s for complete sentence before emitting
                 combined = agent._accumulated_transcript
                 agent._accumulated_transcript = ""
                 if combined:
@@ -864,7 +988,10 @@ async def entrypoint(ctx: JobContext):
     else:
         greeting = "Hi, my name is Priya, how can I help you?"
     await asyncio.sleep(0.3)
-    await session.say(greeting)
+    try:
+        await session.say(greeting)
+    except Exception as e:
+        print(f"[AGENT] Greeting speech warning (handled safely): {e}")
     await agent.emit_assistant_message(greeting)
     turn_log.log("GREETING_SENT")
     turn_log.end()

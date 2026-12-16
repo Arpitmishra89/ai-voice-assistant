@@ -148,43 +148,8 @@ class TransliteratingSTT(stt.STT):
         return event
 
 
-# Monkeypatch Sarvam TTS 1.5.1 streaming bug
-# (Forces MP3 codec and handles decoding properly without upgrading packages)
-import json
-import aiohttp
-from livekit.agents import tts
+# Native Sarvam TTS without forced MP3 monkeypatch
 
-_original_send_str = aiohttp.ClientWebSocketResponse.send_str
-async def _patched_send_str(self, data, *args, **kwargs):
-    try:
-        if isinstance(data, str):
-            msg = json.loads(data)
-            if msg.get("type") == "config":
-                if "data" in msg:
-                    msg["data"]["output_audio_codec"] = "mp3"
-                data = json.dumps(msg)
-    except Exception:
-        pass
-    return await _original_send_str(self, data, *args, **kwargs)
-aiohttp.ClientWebSocketResponse.send_str = _patched_send_str
-
-_original_initialize = tts.AudioEmitter.initialize
-def _patched_initialize(self, *args, **kwargs):
-    frame = sys._getframe()
-    is_streaming_sarvam = False
-    while frame:
-        filename = frame.f_code.co_filename
-        if "sarvam" in filename:
-            if kwargs.get("stream") is True:
-                is_streaming_sarvam = True
-                break
-        frame = frame.f_back
-
-    if is_streaming_sarvam:
-        kwargs["mime_type"] = "audio/mpeg"
-
-    return _original_initialize(self, *args, **kwargs)
-tts.AudioEmitter.initialize = _patched_initialize
 
 
 
@@ -223,8 +188,22 @@ def _ensure_env():
 
 def create_stt(language: str = "en"):
     _ensure_env()
-    from livekit.plugins import groq
+    deepgram_key = os.getenv("DEEPGRAM_API_KEY")
+    if deepgram_key:
+        if language == "hi":
+            base_stt = deepgram.STT(
+                model="nova-2",
+                language="hi"
+            )
+            return TransliteratingSTT(base_stt)
+        else:
+            return deepgram.STT(
+                model="nova-2",
+                language="en"
+            )
     
+    # Fallback to Groq STT if Deepgram key is missing
+    from livekit.plugins import groq
     if language == "hi":
         base_stt = groq.STT(
             model="whisper-large-v3",
@@ -246,7 +225,7 @@ def create_llm():
 
     # 1. Groq
     if preferred_provider == "groq" or (not preferred_provider and os.getenv("GROQ_API_KEY")):
-        model_name = preferred_model or "gpt-oss-20b"
+        model_name = preferred_model or "llama-3.1-8b-instant"
         print(f"[LLM] Initializing Groq with model: {model_name}")
         return GroqLLM(
             model=model_name,
@@ -280,10 +259,10 @@ def create_llm():
         except Exception as e:
             print(f"[LLM] Direct Google plugin initialization failed: {e}")
 
-    # Fallback to Groq gpt-oss-20b
-    print("[LLM] Initializing Groq gpt-oss-20b (fallback)")
+    # Fallback to Groq llama-3.1-8b-instant
+    print("[LLM] Initializing Groq llama-3.1-8b-instant (fallback)")
     return GroqLLM(
-        model="gpt-oss-20b",
+        model="llama-3.1-8b-instant",
         temperature=0.3,
     )
 
@@ -302,6 +281,11 @@ def create_tts(language: str = "en"):
             enable_preprocessing=False,
         )
     else:
+        # Use Deepgram Aura for English: high fidelity, ultra-low latency, no WebSocket crashes
+        if os.getenv("DEEPGRAM_API_KEY"):
+            return deepgram.TTS(
+                model="aura-asteria-en"
+            )
         return sarvam.TTS(
             target_language_code="en-IN",
             model="bulbul:v3",
@@ -318,8 +302,8 @@ def create_vad():
     vad = SileroVAD.load(
         activation_threshold=0.40,
         deactivation_threshold=0.50,
-        min_silence_duration=2.0,
-        prefix_padding_duration=0.4,
+        min_silence_duration=0.85,
+        prefix_padding_duration=0.3,
         sample_rate=16000,
     )
     return vad
