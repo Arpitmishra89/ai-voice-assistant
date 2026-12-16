@@ -1,4 +1,4 @@
-# AlgoFlow AI Voice Assistant (Healthcare)
+# AI Voice Assistant (Healthcare)
 
 An intelligent, real-time bilingual voice assistant designed to automate hospital receptionist workflows. "Priya", our AI agent, seamlessly converses with patients in English and Hindi, understands their symptoms, automatically maps them to the correct medical specialization, and handles end-to-end appointment bookings. 
 
