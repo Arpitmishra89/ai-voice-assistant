@@ -1,30 +1,43 @@
 import { useMemo } from 'react';
 import { motion } from 'framer-motion';
+import type { AgentState } from '../../types/state';
 
 interface WaveformProps {
   isActive: boolean;
   audioLevel: number;
+  agentState?: AgentState;
 }
 
 const RING_COUNT = 4;
 
-export function Waveform({ isActive, audioLevel }: WaveformProps) {
+function getRingRgba(agentState: AgentState, opacity: number): string {
+  switch (agentState) {
+    case 'speaking':
+      return `rgba(56, 189, 248, ${opacity})`;
+    case 'thinking':
+      return `rgba(251, 191, 36, ${opacity})`;
+    default:
+      return `rgba(139, 92, 246, ${opacity})`;
+  }
+}
+
+export function Waveform({ isActive, audioLevel, agentState = 'idle' }: WaveformProps) {
   const rings = useMemo(
     () =>
       Array.from({ length: RING_COUNT }, (_, i) => ({
         id: i,
-        baseScale: 1 + (i + 1) * 0.3,
-        baseOpacity: 0.2 - i * 0.04,
-        delay: i * 0.15,
+        baseScale: 1 + (i + 1) * 0.28,
+        baseOpacity: 0.24 - i * 0.045,
+        delay: i * 0.16,
       })),
     [],
   );
 
   return (
-    <div className="absolute inset-0 flex items-center justify-center" aria-hidden="true">
+    <div className="pointer-events-none absolute inset-0 flex items-center justify-center" aria-hidden="true">
       {rings.map((ring) => {
-        const scale = isActive ? ring.baseScale + audioLevel * 0.5 : ring.baseScale;
-        const opacity = isActive ? ring.baseOpacity + audioLevel * 0.3 : ring.baseOpacity;
+        const scale = isActive ? ring.baseScale + audioLevel * 0.55 : ring.baseScale;
+        const opacity = isActive ? Math.min(0.7, ring.baseOpacity + audioLevel * 0.35) : ring.baseOpacity * 0.7;
 
         return (
           <motion.div
@@ -33,14 +46,14 @@ export function Waveform({ isActive, audioLevel }: WaveformProps) {
             style={{
               width: 120,
               height: 120,
-              borderColor: `rgba(139, 92, 246, ${opacity})`,
+              borderColor: getRingRgba(agentState, opacity),
             }}
             animate={{
               scale: [scale, scale + 0.08, scale],
-              opacity: [opacity, opacity + 0.1, opacity],
+              opacity: [opacity, Math.min(0.85, opacity + 0.12), opacity],
             }}
             transition={{
-              duration: 2 + ring.id * 0.5,
+              duration: isActive ? 1.6 + ring.id * 0.35 : 2.6 + ring.id * 0.5,
               repeat: Infinity,
               ease: 'easeInOut',
               delay: ring.delay,

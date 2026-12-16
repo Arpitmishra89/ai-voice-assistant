@@ -171,6 +171,8 @@ export function useConversation(): ConversationHook {
   const clear = useCallback(() => {
     messagesRef.current = [];
     setMessages([]);
+    hasPartialRef.current = false;
+    hasPartialAssistantRef.current = false;
     idCounterRef.current = 0;
   }, []);
 

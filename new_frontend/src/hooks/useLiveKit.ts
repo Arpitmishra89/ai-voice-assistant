@@ -21,6 +21,7 @@ export interface LiveKitState {
   connect: (language?: string) => Promise<void>;
   disconnect: () => Promise<void>;
   setMicEnabled: (enabled: boolean) => Promise<void>;
+  clearError: () => void;
   isMicEnabled: boolean;
   localAudioTrack: MediaStreamTrack | null;
 }
@@ -163,10 +164,13 @@ export function useLiveKit(
       setRoom(r);
       setConnectionStatus("connected");
     } catch (err) {
+      clearCleanups();
+      removeAudioElements();
       const message = err instanceof Error ? err.message : "Failed to connect";
       setError(message);
       setConnectionStatus("disconnected");
       roomRef.current = null;
+      throw err;
     } finally {
       connectingRef.current = false;
     }
@@ -198,8 +202,13 @@ export function useLiveKit(
     } catch (err) {
       const message = err instanceof Error ? err.message : "Failed to toggle microphone";
       setError(message);
+      throw err;
     }
   }, [refreshLocalTrack]);
+
+  const clearError = useCallback(() => {
+    setError(null);
+  }, []);
 
   // FIX 1: On unmount (including StrictMode's fake unmount), destroy everything
   useEffect(() => {
@@ -222,6 +231,7 @@ export function useLiveKit(
     connect,
     disconnect,
     setMicEnabled,
+    clearError,
     isMicEnabled,
     localAudioTrack,
   };

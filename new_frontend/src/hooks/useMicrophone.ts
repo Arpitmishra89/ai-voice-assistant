@@ -69,6 +69,9 @@ export function useMicrophone(
     streamRef.current = stream;
 
     const ctx = getSharedAudioContext();
+    if (ctx.state === "suspended") {
+      await ctx.resume();
+    }
     const source = ctx.createMediaStreamSource(stream);
     sourceRef.current = source;
 

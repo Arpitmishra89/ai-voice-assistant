@@ -1,11 +1,18 @@
 import { useLanguage } from "../../context/LanguageContext";
 
-export function LanguageSelector() {
+interface LanguageSelectorProps {
+  disabled?: boolean;
+}
+
+export function LanguageSelector({ disabled = false }: LanguageSelectorProps) {
   const { language, setLanguage } = useLanguage();
 
   return (
     <select
       value={language}
+      disabled={disabled}
+      title={disabled ? "Disconnect the active call to change language" : "Select language"}
+      aria-label="Select language"
       onChange={(e) =>
         setLanguage(e.target.value as "en" | "hi")
       }
@@ -19,6 +26,8 @@ export function LanguageSelector() {
         text-sm
         text-white
         outline-none
+        disabled:cursor-not-allowed
+        disabled:opacity-50
       "
     >
       <option value="en">
